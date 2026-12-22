@@ -63,9 +63,13 @@ jobs:
 
       - name: 设置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
-        with:
-          # 上游 gradle wrapper 是 8.14.9（git 里已锁）；这里只开缓存
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+        # ⚠️ 不要加 `cache-read-only`！
+        #    第一版写过 `cache-read-only: ${{ github.ref != 'refs/heads/main' }}`
+        #    —— 本仓推的是 feat/dexpatcher（不是 main）→ 只读 → 缓存永远是空的
+        #    → 每次都要从零下载 Kotlin 插件等依赖（实测**配置阶段 74 秒**）。
+        #    日志里两行是证据：
+        #      Gradle User Home cache not found. Will initialize empty.
+        #      Cache is read-only: will not save state for use in subsequent builds.
 
       - name: 下载样本（13 条测试要它）
         run: |
