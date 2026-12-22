@@ -104,7 +104,10 @@ jobs:
       - name: 编译 + 单测
         run: |
           set -euo pipefail
-          ./gradlew --no-daemon :dexpatcher:test
+          # --init-script：给 buildscript 与项目仓库加阿里云镜像。
+          # ⚠️ 第一次跑挂在 mavenCentral 429 Too Many Requests（jgit 拉不下来）——
+          #    上游 build.gradle 只写了 mavenCentral()，改它算改上游 → 走 init script。
+          ./gradlew --no-daemon --init-script .github/gradle-init.gradle :dexpatcher:test
 
       - name: 汇总测试结果（数 skip —— 别信 BUILD SUCCESSFUL）
         # AGENTS §1.2：`BUILD SUCCESSFUL` 里可能有 assumeTrue 跳过的用例。

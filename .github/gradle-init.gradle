@@ -1,0 +1,31 @@
+// CI 用 Gradle init script —— 加阿里云镜像。
+//
+// 【为什么需要】第一次跑 GitHub Actions 挂在：
+//   > Could not resolve org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r
+//     > Could not GET 'https://repo.maven.apache.org/maven2/...' ... status code 429
+//   即 mavenCentral 对 runner 出口 IP 限流（429 Too Many Requests）。
+//   上游 build.gradle 只写了 `repositories { mavenCentral() }`（两处：buildscript 与
+//   subprojects）—— 改它算改上游，所以走 init script 注入，**不改上游文件**。
+//
+// 【怎么生效】workflow 里 `./gradlew --init-script .github/gradle-init.gradle …`。
+//   init script 在 project 的 build script **之前**执行，所以这里加的仓库排在
+//   build.gradle 的 mavenCentral() 之前 → 先走镜像，镜像没有再回落中央仓库。
+//
+// ⚠️ 只影响 CI（本机不带这个参数）。想本地也用就自己加同一行 --init-script。
+// ⚠️ 镜像地址抄自 jian_box/settings.gradle.kts（那边同样因为 429 才用阿里云）。
+
+def mirrors = [
+    'https://maven.aliyun.com/repository/public',
+    'https://maven.aliyun.com/repository/google',
+]
+
+allprojects {
+    buildscript {
+        repositories {
+            mirrors.each { m -> maven { url = m } }
+        }
+    }
+    repositories {
+        mirrors.each { m -> maven { url = m } }
+    }
+}
