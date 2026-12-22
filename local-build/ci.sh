@@ -142,11 +142,24 @@ publish)
         echo "❌ 没有令牌：CNB_TOKEN（云端注入）或 gradle.properties 的 cnbArtifactsGradlePassword"
         exit 1
     fi
-    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION + $GROUP_ID:dexlib2:$DEXLIB2_VERSION → maven-libs ==="
-    # ⚠️ 只发这两个模块（dexpatcher 依赖 dexlib2，两个必须一起发，否则消费方解析不到）。
-    #    根 build.gradle 的 maven_release_projects 里还有 smali / baksmali / util ——
-    #    那三个我们用不到，不发（少两个制品 + 少两个上游文件的构建负担）。
-    ./gradlew --no-daemon :dexlib2:publish :dexpatcher:publish
+    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION → maven-libs ==="
+    # ⚠️ 制品的**版本号是不可变契约**（制品库也禁止覆盖：PUT 已存在的版本 → 409 Conflict）。
+    #    dexlib2 的版本号来自根 build.gradle（上游的 `3.0.10`）—— 上游不变它就不变，
+    #    也就是说 dexlib2 **只在第一次**（0.2.0 那次）发；之后 dexpatcher 发新版时
+    #    dexlib2:3.0.10 已经在制品库里了 → 再 :dexlib2:publish 会 409。
+    #    ⇒ 先探一下：已在就不发它（否则整条 publish 会失败）。
+    #    （实测 2026-12-23 发 0.2.1 时踩到：`Could not PUT ... dexlib2-3.0.10.jar ... 409 Conflict`）
+    DEXLIB2_BASE="https://maven.cnb.cool/zzgs219/maven-libs/-/packages/$(echo "$GROUP_ID" | tr '.' '/')/dexlib2/$DEXLIB2_VERSION"
+    DEXLIB2_CODE=$(curl -s -m 20 -o /dev/null -w "%{http_code}" \
+        "$DEXLIB2_BASE/dexlib2-$DEXLIB2_VERSION.pom" || echo 000)
+    if [ "$DEXLIB2_CODE" = "200" ]; then
+        echo "  ⏭️  dexlib2:$DEXLIB2_VERSION 已在制品库（HTTP 200）→ 跳过它（版本号是契约，不能覆盖）"
+        TARGETS=":dexpatcher:publish"
+    else
+        echo "  dexlib2:$DEXLIB2_VERSION 还不在制品库（HTTP $DEXLIB2_CODE）→ 一起发"
+        TARGETS=":dexlib2:publish :dexpatcher:publish"
+    fi
+    ./gradlew --no-daemon $TARGETS
     echo
     echo "=== 回读制品库确认可拉 ==="
     for a in "$ARTIFACT_ID:$VERSION" "dexlib2:$DEXLIB2_VERSION"; do
