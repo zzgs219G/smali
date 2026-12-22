@@ -256,6 +256,25 @@ internal object PoolInjector {
         val newInsnsStringIdxWords: List<Int>? = null,
         /** 与 [newInsnsStringIdxWords] 一一对应：每个 string_idx 字引用 `strings` 的下标 */
         val newInsnsStringIdxRefs: List<Int>? = null,
+
+        /**
+         * **替换方法体**：不拷原指令，重建出来的 code_item 里只有 [newInsns]。
+         *
+         * 用途：`DexCallInjector.Spec.replaceBody`（jian_box 的 `REPLACE_BODY`
+         * 打桩 / 劫持模式）。在此之前那条路只能走「dexlib2 全量重写」
+         * （`DexPool.writeTo`）。
+         *
+         * ⚠️ 三条连带纪律（实现见 PoolInjector 的 `replaceBody` 分支）：
+         * 1. **tries 一起丢**（`tries_size` 写 0）—— 原 try 的 addr 指向的指令
+         *    已经不存在了；留着就是「结构合法、运行时跳飞」。
+         * 2. **`debug_info_off` 写 0**（丢行号）—— 它的 addr 也是按原指令序号。
+         * 3. **`registers_size` / `outs_size` 重算**：
+         *    `registers_size = max(参数寄存器数, newInsns 用到的最大寄存器 + 1)`；
+         *    `outs_size = max(原 outs, newInsns 的需求)`（插 invoke 时同样）。
+         *    ⚠️ 参数寄存器号是**绝对编号**（最后的 `ins_size` 个）——
+         *    所以 `registers_size` 至少等于 `ins_size`，否则 ART 拒收。
+         */
+        val replaceBody: Boolean = false,
     )
 
     /** 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。 */
@@ -1104,11 +1123,15 @@ internal object PoolInjector {
                         "${insnPatch.methodName}${insnPatch.methodSig}"
                 )
                 if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
-                    // 带 try 的方法要重算 try 项的指令偏移 —— 两条路径现在都支持：
+                    // 带 try 的方法要重算 try 项的指令偏移 —— 三条路径现在都支持：
                     // · `insertBeforeReturn`：beforeRet 分支里构造 addrMap（多点，逐段）
                     // · `newInsns` 头插：下面重建 tries 时按单一 delta `prefix.size` 平移
-                    // 保留这个分支只是为了让「那两条都没走」的情形（理论不存在）有兜底。
-                    if (insnPatch.insertBeforeReturn == null && insnPatch.newInsns.isEmpty()) {
+                    // · `replaceBody`（2026-12-23 新增）：tries **直接丢掉**（写 0）——
+                    //   原指令都没了，try 的 addr 指着不存在的指令
+                    // 保留这个分支只是为了让「三条都没走」的情形（理论不存在）有兜底。
+                    if (insnPatch.insertBeforeReturn == null &&
+                        insnPatch.newInsns.isEmpty() && !insnPatch.replaceBody
+                    ) {
                         return Result.Failed(
                             "${insnPatch.methodName} 带 try/catch 块，当前注入路径不支持；" +
                                 "请改用全量重写"
@@ -1184,6 +1207,10 @@ internal object PoolInjector {
                     // 全量剥 debug_info：所有 code_item 的 debug_info_off 写 0。
                     // 段里也不产出任何 debug_info 项 → map 里没有 0x2003。
                     0
+                } else if (oldDbg != 0 && co == patchCodeOff && insnPatch!!.replaceBody) {
+                    // replaceBody：原指令被丢弃 → debug_info 的 addr（指令序号）
+                    // 全部作废。写 0（丢行号），段里那份照常重写（别的共用者还要用）。
+                    0
                 } else if (oldDbg != 0 && co == patchCodeOffForDbg && dropDbgTarget) {
                     // insertBeforeReturn 的多点插入：这个方法的 debug_info 被丢弃
                     // （见上面 dropDbgTarget 的说明）。0 = 无 debug_info。
@@ -1197,7 +1224,19 @@ internal object PoolInjector {
                         )
                     rel + 1
                 } else 0
-                codeItemBuf.u16(src.u16(co + DexFormat.CI_REGISTERS_SIZE))
+                // ── replaceBody 时 registers_size 要重算 ──
+                // 原方法的寄存器数是为「原指令」定的。原指令被丢弃后：
+                //   · 下界仍是 insSize（参数寄存器是绝对编号，占最后 insSize 个）
+                //   · 上界看 newInsns 用到的最大寄存器 + 1
+                // ⚠️ 取 maxOf 二者，不能用「newInsns 算出来的」直接覆盖 ——
+                //    那样会把 p0/p1 这些参数寄存器挤到不存在的编号上。
+                val replaceBody0 = co == patchCodeOff && insnPatch!!.replaceBody
+                val oldRegs = src.u16(co + DexFormat.CI_REGISTERS_SIZE)
+                val regsSize = if (replaceBody0) {
+                    val ins = src.u16(co + DexFormat.CI_INS_SIZE)
+                    maxOf(ins, highestRegisterUsed(insnPatch!!.newInsns) + 1)
+                } else oldRegs
+                codeItemBuf.u16(regsSize)
                 codeItemBuf.u16(src.u16(co + DexFormat.CI_INS_SIZE))
                 // ⚠️ outs_size 必须重算：它是「本方法调用别的方法时最多用掉几个
                 // 参数寄存器」的上限。原方法若 outs_size=0（没调用过带参方法），
@@ -1211,7 +1250,11 @@ internal object PoolInjector {
                     oldOuts
                 }
                 codeItemBuf.u16(outsSize)
-                codeItemBuf.u16(triesSize)
+                // ── replaceBody：把 tries 也一起丢掉 ──
+                // 原 try 的 start_addr 指着已被丢弃的指令 → 留着就是「结构合法、
+                // 运行时跳飞」。故 replaceBody 时 tries_size 写 0（handler 也不写）。
+                val replaceBody = co == patchCodeOff && insnPatch!!.replaceBody
+                codeItemBuf.u16(if (replaceBody) 0 else triesSize)
                 codeItemBuf.u32(newDbg.toLong())
                 // 指令区：目标方法在最前面插入新指令，原指令接在后面
                 val isPatchTarget = (co == patchCodeOff)
@@ -1367,7 +1410,10 @@ internal object PoolInjector {
                 // 只写新指令数会让 ART 认为这个方法只剩那几条指令，
                 // 于是它按错误长度推进，撞到下一项的起始字节上报
                 // `Non-zero padding ... before section of type 8193`。
-                val totalInsns = (prefix?.size ?: 0) + insnsSize
+                //
+                // ⚠️ replaceBody：**不拷原指令**，totalInsns 只算 prefix。
+                val keepOldInsns = !(isPatchTarget && insnPatch!!.replaceBody)
+                val totalInsns = (prefix?.size ?: 0) + if (keepOldInsns) insnsSize else 0
                 codeItemBuf.u32(totalInsns.toLong())
                 if (prefix != null) {
                     // 指令模板里每条 invoke 的 method_idx 那一位是占位 0，
@@ -1411,10 +1457,17 @@ internal object PoolInjector {
                     }
                 }
                 codeItemBuf.bytes(
-                    dexBytes.copyOfRange(co + DexFormat.CI_INSNS, co + DexFormat.CI_INSNS + insnsSize * 2)
+                    // ⚠️ replaceBody：不拷原指令（原方法体整个丢掉）
+                    if (keepOldInsns) {
+                        dexBytes.copyOfRange(co + DexFormat.CI_INSNS, co + DexFormat.CI_INSNS + insnsSize * 2)
+                    } else {
+                        ByteArray(0)
+                    }
                 )
                 // tries 区
-                if (triesSize > 0) {
+                // ⚠️ replaceBody 时上面已把 tries_size 写 0 —— 这里也不能写 tries 字节，
+                //    否则多出来的那段会被当成下一个 code_item（结构合法、语义全错）。
+                if (triesSize > 0 && keepOldInsns) {
                     // 奇数条指令后要补 2 字节，tries 区才是 4 对齐
                     if ((totalInsns and 1) != 0) codeItemBuf.u16(0)
                     // ⚠️ 方法头插了 `prefix.size` 个**字**：所有指令序号都 +prefix.size
@@ -2405,6 +2458,13 @@ internal object PoolInjector {
             val shiftedPatches = ArrayList<InstructionRefRemapper.Patch>(insnPatches.size)
 
             insnPatches.forEach { patch ->
+                // ⚠️ replaceBody：目标方法体内的**原指令已被丢弃**，
+                // 那些「原指令里的池下标」的 patch 无处可写（也无需写）。
+                // 若不跳过：absOffset 会落到新 code_item 之外（实测报
+                // `…后得到 362，落在段 316..359 之外`）。
+                if (patch.ownerCodeOff == patchCodeOff && insnPatch?.replaceBody == true) {
+                    return@forEach
+                }
                 // ⚠️ `collect` 已经把 absOffset 算成「新 code_item 的**段内**位置」：
                 // 它用 `shift = newCodeOff - oldCodeOff` 修正过，而那个 newCodeOff
                 // 来自 movedCodeItems，本来就是段内偏移。

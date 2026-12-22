@@ -71,10 +71,22 @@ object FastInjector {
         /** 池注入各阶段完成时回调，用于 UI 显示「现在在做什么」 */
         onStage: ((String) -> Unit)? = null,
     ): Result {
-        // ── 粗筛一：替换方法体会丢弃原指令 ──
-        if (spec.replaceBody) {
-            return Result.NotApplicable("替换方法体模式需要丢弃原指令，增量路径暂不支持")
-        }
+        // ── 粗筛一：替换方法体 ──
+        //
+        // ⚠️ 2026-12-23 起**支持**了（`InsnPatch.replaceBody`）：增量路径不拷原指令，
+        // 只保留 newInsns（注入的 calls + 兜底 return）。
+        // 以前这里直接 NotApplicable → jian_box 的 REPLACE_BODY 只能走
+        // DexCallInjector 的「dexlib2 全量重写」（慢）。
+        //
+        // 语义对齐 DexCallInjector.replaceBody（那段是参考实现）：
+        //   · 原指令整段丢弃（含它自带的 return）
+        //   · 末尾必须补一个兜底 return（不补 → `missing return instruction`）
+        //   · 非 void 方法只能返回 0/null（原返回值丢了）→ 要 warning
+        //   · tries / debug_info 一起丢
+        // ⚠️ **不**调 invoke-super —— DexCallInjector 的 replaceBody 也不调
+        //   （它只在 `created`（方法不存在）时才补 super；replaceBody 的
+        //   `keepOriginalMetadata` 是 `!created && !spec.replaceBody`）。
+        //   直接在这条路径上补 super 会与全量路径行为不一致。
 
         // ── 粗筛二：方法不存在时要新建（要改 class_data_item，池注入不覆盖）──
         val header = DexPatcher.codeHeader(
@@ -140,6 +152,31 @@ object FastInjector {
             warnings += "寄存器超出 v15 或超过 5 个，已自动改用 /range 形态"
         }
 
+        // ── replaceBody：末尾补一个兜底 return ──
+        //
+        // 原指令（含它自带的 return）被整段丢弃 → 方法末尾必须自己补一条，
+        // 否则校验器判 dex 非法（`missing return instruction`）。
+        // 与 DexCallInjector.replaceBody 同语义：
+        //   V → return-void（0x0e，10x）
+        //   Z/B/S/C/I → return v0（0x0f，11x：op | AA<<8，AA=0）
+        //   J/D → return-wide v0（0x10）
+        //   其它（对象）→ return-object v0（0x11）
+        // ⚠️ 非 void 时原返回值丢了，只能返回 0/null → 必须 warning（不许悄悄发生）。
+        if (spec.replaceBody) {
+            val ret = spec.methodSignature.substringAfterLast(')')
+            val insn: ShortArray = when (ret) {
+                "V" -> shortArrayOf(0x000e)                       // return-void（10x）
+                "Z", "B", "S", "C", "I" -> shortArrayOf(0x000f)   // return v0（11x, AA=0）
+                "J", "D" -> shortArrayOf(0x0010)                  // return-wide v0
+                else -> shortArrayOf(0x0011)                      // return-object v0
+            }
+            if (ret != "V") {
+                warnings += "替换方法体：${spec.methodName} 返回 $ret，" +
+                    "原返回值已丢失，现返回 0/null"
+            }
+            encoded += insn.toList()
+        }
+
         // ── 第三步：把 invoke 插进目标方法 ──
         //
         // 【为什么复用 PoolInjector 而不是 DexPatcher】
@@ -172,6 +209,8 @@ object FastInjector {
                 methodSig = spec.methodSignature,
                 newInsns = encoded.toShortArray(),
                 methodIdxWords = methodIdxWords,
+                // replaceBody：不拷原指令、tries/debug_info 一起丢
+                replaceBody = spec.replaceBody,
             ),
             onStage = onStage,
         )

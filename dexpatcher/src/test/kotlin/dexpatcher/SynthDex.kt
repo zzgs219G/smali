@@ -207,7 +207,8 @@ internal object SynthDex {
         )
     )
 
-    private fun build(methods: List<ImmutableMethod>): ByteArray {
+    /** 内部构建器（测试可以调，如 ReplaceBodyTest 要造「返回 I 的方法」）。 */
+    internal fun build(methods: List<ImmutableMethod>): ByteArray {
         val cls = ImmutableClassDef(
             "Lt/Host;", 0x1, "Ljava/lang/Object;", null, null, null, null, methods,
         )

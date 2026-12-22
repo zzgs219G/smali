@@ -386,7 +386,10 @@ class InjectionRegressionTest {
 
     /** 注入不适用时要给出原因，而不是抛异常。 */
     @Test
-    fun `replaceBody 模式返回 NotApplicable 并给出原因`() {
+    fun `replaceBody 模式走增量路径（0_2_0 起不再 NotApplicable）`() {
+        // ⚠️ 2026-12-23 改：replaceBody 现在支持了（PoolInjector.InsnPatch.replaceBody）。
+        //    这条原来断言「返回 NotApplicable」—— 那时确实不支持。
+        //    现在的判据：应 Injected，且方法体只剩注入指令 + 兜底 return。
         val dex = SynthDex.host()
         val spec = DexCallInjector.Spec(
             "Lt/Host;", "run", "()V",
@@ -394,8 +397,11 @@ class InjectionRegressionTest {
             replaceBody = true,
         )
         val r = FastInjector.tryInject(dex, spec)
-        assertTrue("应返回 NotApplicable，实际：$r", r is FastInjector.Result.NotApplicable)
-        assertTrue((r as FastInjector.Result.NotApplicable).reason.isNotBlank())
+        assertTrue("replaceBody 应走增量了，实际：$r", r is FastInjector.Result.Injected)
+        val out = (r as FastInjector.Result.Injected).dex
+        val insns = SynthDex.insns(out, "Lt/Host;", "run")
+        assertEquals("只剩注入的 invoke + 兜底 return", 2, insns.size)
+        assertEquals("末条应是 return-void", "return-void", insns[1].opcode.name)
     }
 
     /** 目标方法不存在 → NotApplicable（需要新建方法，得走全量）。 */
