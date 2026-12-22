@@ -25,6 +25,8 @@
 // 的 `version = '3.0.10'`：根版本号是上游 smali 的发布版本，本模块的版本是
 // 「DexPatcher 自己的能力集」，两者各自独立演进。
 
+import java.util.Properties
+
 plugins {
     kotlin("jvm") version "2.4.10"
     `maven-publish`
@@ -56,9 +58,9 @@ group = releaseProps.getProperty("GROUP_ID")
 dependencies {
     // api 而非 implementation：`DexOpcodes.forBytes(): Opcodes` 让 dexlib2 的类型
     // 出现在本模块的公开签名里。
-    api project(':dexlib2')
+    api(project(":dexlib2"))
 
-    testImplementation 'junit:junit:4.13.2'
+    testImplementation("junit:junit:4.13.2")
 }
 
 // 中文测试方法名 → HTML 报告文件名里带中文，而 Gradle 按 JVM 的文件名编码
