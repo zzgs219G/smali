@@ -1,0 +1,295 @@
+package dexpatcher
+
+
+/**
+ * 增量注入的门面：**先试增量，不行就如实说为什么**。
+ *
+ * ## 它在整体架构里的位置
+ *
+ * ```
+ * ApkInjectPipeline
+ *     └─ FastInjector.tryInject()      ← 本文件
+ *           ├─ 池注入 + 指令注入 → PoolInjector.addMethodRefs()
+ *           └─ 不适用 → 返回 NotApplicable(原因)
+ *                          └─ 调用方退回 DexCallInjector.inject()（全量）
+ * ```
+ *
+ * ⚠️ 这里**不走** [DexPatcher.replaceCode]：它「原文件末尾追加新 code_item」
+ * 的做法违反 ART 的四条布局约束（map offset 递增 / 物理顺序 / 段间零填充 /
+ * 同 type 连续），产物会被拒收。已标 `@Deprecated`。
+ *
+ * ## 为什么是「试了再说」而不是「先判可行再选」
+ *
+ * 可行性有五个条件：方法存在、有方法体、无 try/catch、调用引用能进池、
+ * 寄存器能编码。逐个预判要在 [PoolInjector] 之外再复制一遍判定逻辑，
+ * 两处判定迟早漂移（这正是 `踩坑记录` 坑 26 的教训）。
+ *
+ * 所以这里只做**最外层**的粗筛（新建方法 / 替换方法体这两种模式注定不行），
+ * 其余交给 [PoolInjector] 自己跑：它内部遇到不支持的情况会返回 `Failed`，
+ * 那时带着原因退回全量——比在门面里猜准确。
+ */
+object FastInjector {
+
+    /** 增量路径的结论。 */
+    sealed interface Result {
+        /** 成功，[dex] 是新字节 */
+        data class Injected(
+            val dex: ByteArray,
+            val injectedCount: Int,
+            val warnings: List<String>,
+            /** 增量耗时的事实，供日志说明「快在哪」 */
+            val note: String,
+        ) : Result {
+            /** 同 [DexPatcher.Outcome.Ok]：`dex` 是几十 MB 的数组，不能让默认 toString 打出来。 */
+            override fun toString(): String =
+                "Injected(dex=${dex.size}B, injectedCount=$injectedCount, warnings=${warnings.size})"
+        }
+
+        /**
+         * 增量不适用。**这不是失败**——调用方应当退回全量路径，
+         * 并把 [reason] 作为「为什么这次慢」的解释。
+         */
+        data class NotApplicable(val reason: String) : Result
+    }
+
+    /**
+     * 尝试用增量方式完成一次注入。
+     *
+     * 走的路径是**池注入 + 指令注入**（[PoolInjector.addMethodRefs]）：
+     * 把每条 call 的目标方法登记进池（已在池里的复用下标），
+     * 同一次池重排里把 invoke 指令插到目标方法最前面。
+     * 这是本工具的核心场景——载荷类是外部类，永远不在宿主池里。
+     *
+     * 不适用时返回 [Result.NotApplicable]，让调用方退回全量。
+     *
+     * @param dexBytes 目标 dex 的原始字节
+     * @param spec 与 [DexCallInjector.inject] 完全相同的规格
+     */
+    fun tryInject(
+        dexBytes: ByteArray,
+        spec: DexCallInjector.Spec,
+        /** 池注入各阶段完成时回调，用于 UI 显示「现在在做什么」 */
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        // ── 粗筛一：替换方法体会丢弃原指令 ──
+        if (spec.replaceBody) {
+            return Result.NotApplicable("替换方法体模式需要丢弃原指令，增量路径暂不支持")
+        }
+
+        // ── 粗筛二：方法不存在时要新建（要改 class_data_item，池注入不覆盖）──
+        val header = DexPatcher.codeHeader(
+            dexBytes, spec.ownerType, spec.methodName, spec.methodSignature
+        ) ?: return Result.NotApplicable(
+            "${spec.methodName}${spec.methodSignature} 不存在或无方法体，需要全量写入来新建"
+        )
+
+        // ── 粗筛三：带 try/catch 的方法 ──
+        //
+        // ⚠️ 2026-12-20 起**支持**了：头插 prefix 是「单一 delta」，
+        // `PoolInjector` 重建 tries 时会按 `old + prefix.size` 平移
+        // （try 的 start_addr/insn_count、handler 的 addr 都跟着挪）。
+        // 之前这里直接 NotApplicable —— 真实 dex 上那条路走不通：
+        // `xiApplication.onCreate`（第①层注入点）实测带 8 个 try。
+        // 保留这条注释是因为「带 try 不行」曾是本库的已知识别边界。
+
+        // ── 第一步 + 第二步：编码指令，然后一次性完成「登记方法 + 插入调用」──
+        //
+        // ⚠️ 这里**不能**先单独跑一遍池注入去拿 method_idx：
+        // 每次调用 [-PoolInjector.addMethodRef] 都会产出一份完整的新 dex，
+        // 30MB 级别的 dex 上「第一遍产物 + 第二遍产物 + 原文件」同时驻留
+        // 会直接 OOM（实测 `Failed to allocate a 29989720 byte allocation`，
+        // 崩在注入过程中）。
+        //
+        // 做法：指令里每条 invoke 的 method_idx 先写占位，由 PoolInjector 在算好
+        // 各条的 `methodIdx` 后按 [PoolInjector.InsnPatch.methodIdxWords] 逐条填入。
+        // 于是全程只有**一次**池重排、一份产物。
+        val warnings = mutableListOf<String>()
+        if (spec.calls.isEmpty()) {
+            return Result.NotApplicable("没有要插入的调用")
+        }
+
+        var usedRange = false
+        for (call in spec.calls) {
+            if (call.registers.any { it.startsWith("v") }) {
+                warnings += "引用了 v 寄存器（${call.registers.joinToString()}）：" +
+                    "方法开头它可能尚未赋值，运行时可能异常；建议改用 p0/p1 等参数寄存器"
+            }
+        }
+
+        // 编码：method_idx 位置写占位（由 PoolInjector 回填），并记下每条 invoke
+        // 的 method_idx 在指令流里的**绝对字下标**。
+        //
+        // ⚠️ 每条 invoke 各需要一个下标，且 35c 在字 1、3rc 在字 2 —— 必须由
+        // InstructionEncoder 报（`Result.Ok.methodIdxWord`），不能在这里写死。
+        val encoded = mutableListOf<Short>()
+        val methodIdxWords = ArrayList<Int>(spec.calls.size)
+        for (call in spec.calls) {
+            when (val r = InstructionEncoder.encode(
+                call, InstructionEncoder.PLACEHOLDER, header.registersSize, header.insSize,
+            )) {
+                is InstructionEncoder.Result.Ok -> {
+                    methodIdxWords += encoded.size + r.methodIdxWord
+                    encoded += r.insns.toList()
+                    usedRange = usedRange || r.usedRange
+                }
+                is InstructionEncoder.Result.Failed ->
+                    return Result.NotApplicable("指令编码失败：${r.reason}")
+            }
+        }
+        if (usedRange && spec.calls.none { it.rangeForm }) {
+            warnings += "寄存器超出 v15 或超过 5 个，已自动改用 /range 形态"
+        }
+
+        // ── 第三步：把 invoke 插进目标方法 ──
+        //
+        // 【为什么复用 PoolInjector 而不是 DexPatcher】
+        // DexPatcher 的做法是「原文件 + 末尾追加新 code_item」，这会同时违反
+        // ART 的四条布局约束（map 递增 / 物理顺序 / 段间零填充 / 同 type 连续），
+        // 而且让 code_item 之后所有段的绝对偏移失效 —— 那些偏移散落在
+        // string_ids、proto_ids、class_defs、annotation 等六七个结构里，
+        // 逐个补丁漏一处就是「找不到类」或闪退。
+        //
+        // PoolInjector 本来就要把**每个** code_item 重写一遍（debug_info_off 变了），
+        // 顺手换掉目标方法的指令，不增加任何额外的段移动。
+        //
+        // 一次调用做完两件事：登记全部 refs（已在池里的复用下标、不重复追加）
+        // + 把 invoke 插进目标方法。新增条目的 method_idx 在池重排后由
+        // PoolInjector 按 `methodIdxWords` 逐条回填 —— 所以**不需要**先跑一遍
+        // 拿下标再跑一遍落盘（两遍产物 + 原文件会 OOM，实测过）。
+        val patched = PoolInjector.addMethodRefs(
+            dexBytes,
+            spec.calls.map {
+                PoolInjector.MethodRefRequest(
+                    owner = it.owner,
+                    name = it.name,
+                    paramTypes = it.paramTypes,
+                    returnType = it.returnType,
+                )
+            },
+            PoolInjector.InsnPatch(
+                classType = spec.ownerType,
+                methodName = spec.methodName,
+                methodSig = spec.methodSignature,
+                newInsns = encoded.toShortArray(),
+                methodIdxWords = methodIdxWords,
+            ),
+            onStage = onStage,
+        )
+        return when (patched) {
+            is PoolInjector.Result.Ok -> Result.Injected(
+                dex = patched.dex,
+                injectedCount = spec.calls.size,
+                warnings = warnings,
+                note = buildString {
+                    append("池注入 + 指令注入：${dexBytes.size} → ${patched.dex.size} 字节")
+                    // ⚠️ 必须把 PoolInjector 的 note 接进来。
+                    // 它带着**分段耗时**（`1-read-sections=52ms 10b-annot=2642ms …`），
+                    // 自己另拼一句会把它丢掉 —— 那样用户看到「注入 13 秒」时
+                    // 完全不知道慢在哪一段，只能回来问我，我也只能靠猜。
+                    append(" ｜ ")
+                    append(patched.note)
+                },
+            )
+            is PoolInjector.Result.Failed ->
+                Result.NotApplicable("增量写入失败：${patched.reason}")
+        }
+    }
+
+    /**
+     * 往方法**开头**插这两行（artifact-pipeline 第①层 `inject-loadlib.py` 的等价物）：
+     * ```
+     * const-string v0, "<soName>"
+     * invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
+     * ```
+     *
+     * 与 [tryInject] 的区别：多了一条 `const-string`，它的 **string_idx**
+     * 在池重排后会变，必须回填（见 [PoolInjector.InsnPatch.newInsnsStringIdxWords]）。
+     *
+     * ## 寄存器
+     *
+     * 用 `v0`（**必须是局部寄存器**）。判据同 `inject-loadlib.py`：
+     * `registers_size > ins_size`（参数寄存器在末尾，`v0` 才是局部）。
+     * 零局部寄存器的方法返回 [Result.NotApplicable] —— 那时给 registers_size
+     * +1 会让参数寄存器编号整体平移（同 [PoolInjector.InsnPatch.insertBeforeReturn]
+     * 的说明），本入口不做。
+     */
+    fun tryInjectLoadLibrary(
+        dexBytes: ByteArray,
+        ownerType: String,
+        methodName: String,
+        methodSignature: String,
+        soName: String,
+        onStage: ((String) -> Unit)? = null,
+    ): Result {
+        val header = DexPatcher.codeHeader(dexBytes, ownerType, methodName, methodSignature)
+            ?: return Result.NotApplicable(
+                "${methodName}${methodSignature} 不存在或无方法体，需要全量写入来新建"
+            )
+        if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
+            // 头插 prefix 是单一 delta，PoolInjector 会跟着平移 try 区间 —— 支持
+        }
+        if (header.registersSize <= header.insSize) {
+            return Result.NotApplicable(
+                "${methodName} 没有局部寄存器（registers_size=${header.registersSize}, " +
+                    "ins_size=${header.insSize}），插 const-string v0 会覆盖参数"
+            )
+        }
+        if (soName.isEmpty()) return Result.NotApplicable("soName 不能为空")
+
+        val call = SmaliCallParser.parseLine(
+            "invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V"
+        )
+        val enc = when (val r = InstructionEncoder.encode(
+            call, InstructionEncoder.PLACEHOLDER, header.registersSize, header.insSize,
+        )) {
+            is InstructionEncoder.Result.Ok -> r
+            is InstructionEncoder.Result.Failed ->
+                return Result.NotApplicable("指令编码失败：${r.reason}")
+        }
+
+        // 指令序列：
+        //   字 0   const-string 的 unit0 = op(0x1a) | 寄存器号<<8（31c：AA = 寄存器）
+        //   字 1   const-string 的 string_idx  ← 占位，等池重排后回填
+        //   字 2.. invoke 的 3 个字（method_idx 在字 3）
+        val insns = ShortArray(2 + enc.insns.size)
+        insns[0] = (0x1a or (0 shl 8)).toShort()      // v0
+        insns[1] = 0                                  // string_idx 占位
+        for (i in enc.insns.indices) insns[2 + i] = enc.insns[i]
+        val methodIdxWords = listOf(2 + enc.methodIdxWord)
+
+        val patched = PoolInjector.addMethodRefs(
+            dexBytes,
+            listOf(
+                PoolInjector.MethodRefRequest(
+                    "Ljava/lang/System;", "loadLibrary",
+                    listOf("Ljava/lang/String;"), "V",
+                )
+            ),
+            PoolInjector.InsnPatch(
+                classType = ownerType,
+                methodName = methodName,
+                methodSig = methodSignature,
+                newInsns = insns,
+                methodIdxWords = methodIdxWords,
+                newInsnsStringIdxWords = listOf(1),
+                newInsnsStringIdxRefs = listOf(0),
+            ),
+            onStage = onStage,
+            strings = listOf(soName),
+        )
+        return when (patched) {
+            is PoolInjector.Result.Ok -> Result.Injected(
+                dex = patched.dex,
+                injectedCount = 1,
+                warnings = emptyList(),
+                note = buildString {
+                    append("池注入 + loadLibrary 头插：${dexBytes.size} → ${patched.dex.size} 字节")
+                    append(" ｜ ")
+                    append(patched.note)
+                },
+            )
+            is PoolInjector.Result.Failed ->
+                Result.NotApplicable("增量写入失败：${patched.reason}")
+        }
+    }
+}

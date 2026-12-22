@@ -1,0 +1,259 @@
+package dexpatcher
+
+import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.Opcodes
+import com.android.tools.smali.dexlib2.iface.debug.DebugItem
+import com.android.tools.smali.dexlib2.iface.instruction.Instruction
+import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
+import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
+import com.android.tools.smali.dexlib2.immutable.ImmutableExceptionHandler
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
+import com.android.tools.smali.dexlib2.immutable.ImmutableTryBlock
+import com.android.tools.smali.dexlib2.immutable.debug.ImmutableLineNumber
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
+import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
+import com.android.tools.smali.dexlib2.writer.pool.DexPool
+
+/**
+ * 合成 dex 的测试夹具。
+ *
+ * 【为什么需要它】原来的 14 条用例全部依赖 `~/i.apk` 之类的外部样本，
+ * 样本不在仓库里时用 `assumeTrue` 跳过 —— `./gradlew test` 显示
+ * `BUILD SUCCESSFUL` 但**一条断言都没跑**（实测 started=14 skipped=13）。
+ *
+ * 这里用 dexlib2 的 `DexPool` 现场编一个几百字节的 dex：
+ * 一个类 `Lt/Host;` + 一个小方法。不依赖任何外部文件，
+ * 所有与「多条 call / 3rc / outs_size / debug_info」相关的回归测试都能真跑。
+ */
+internal object SynthDex {
+
+    /** 一条指令的构造辅助：`invoke-static {}` 调宿主自己的方法。 */
+    private fun invokeStatic(owner: String, name: String): Instruction = ImmutableInstruction35c(
+        Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0,
+        ImmutableMethodReference(owner, name, emptyList(), "V"),
+    )
+
+    fun method(
+        owner: String,
+        name: String,
+        params: List<String> = emptyList(),
+        ret: String = "V",
+        registers: Int = 1,
+        insns: List<Instruction> = listOf(ImmutableInstruction10x(Opcode.RETURN_VOID)),
+        debug: List<DebugItem>? = null,
+        accessFlags: Int = 0x1,
+        tryBlocks: List<ImmutableTryBlock>? = null,
+    ): ImmutableMethod = ImmutableMethod(
+        owner, name,
+        params.map { ImmutableMethodParameter(it, null, null) },
+        ret, accessFlags, null, null,
+        ImmutableMethodImplementation(registers, insns, tryBlocks, debug),
+    )
+
+    /**
+     * 最小宿主 dex：`Lt/Host;` 里放
+     *  - `helper()V` —— 一个空方法（让指令里有个真实的 method_idx 作对照）
+     *  - `run()V`    —— 注入目标，registers=4，带两行行号信息（测 debug_info 保留）
+     *
+     * 用 4 个方法寄存器而非 1 个，是为了 `p0` 落在 v3（<=15），走 35c 形态。
+     */
+    fun host(registers: Int = 4, debug: Boolean = true): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    invokeStatic("Lt/Host;", "helper"),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = if (debug) {
+                    listOf(ImmutableLineNumber(0, 42), ImmutableLineNumber(1, 43))
+                } else null,
+            ),
+        )
+    )
+
+    /**
+     * 带**两个 `return-void`** 的方法（无 debug_info）—— 测 `insertBeforeReturn`：
+     * 「每个 return 前都插」而不是只插最后一个。
+     *
+     * `run` 里：`if-eqz p0, :ret1` → `return-void`  → `:ret1` → `return-void`
+     * （用 10t = goto/16 的 if-eqz 不好构造，直接用两条 return-void 相邻 —— 
+     *  目的只是让指令流里出现 **2 个** return-void。）
+     */
+    fun hostTwoReturns(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction10x(Opcode.NOP),   // 占位（让第 1 条不是 return）
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                    ImmutableInstruction10x(Opcode.NOP),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * `run()` 里有一条**操作数低字节恰好是 `0x0e`** 的指令（`const/16 v0, 0xe`）
+     * + 一条真的 `return-void`。
+     *
+     * 用途：测 `insertBeforeReturn` 必须**按指令边界**扫 return-void。
+     * 首版按 word 扫低字节 0x0e → 会在 `const/16` 的**字面量字**前面误插 3 个字，
+     * 把整条指令切成两半（dex 合法、dexlib2 能读，**只有运行时才炸**）。
+     */
+    fun hostReturnWith0eOperand(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    ImmutableInstruction21s(Opcode.CONST_16, 0, 0x0e),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /** `run()` 里**没有** return-void（只有一条 throw）→ 没有可插点。 */
+    fun hostNoReturn(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    ImmutableInstruction11x(Opcode.THROW, 0),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * `run()` **带 try/catch 且 try 区间里包含 return-void**。
+     *
+     * 用途：测 `insertBeforeReturn` 的 try 重映射 —— 插入后 try 的
+     * `start_addr` / `insn_count` 必须跟着挪，否则 catch 覆盖的指令区间会漂。
+     *
+     * 布局（registers=4）：
+     * ```
+     * 0  try_start:
+     *    invoke-static {}        ← 3 字 (0,1,2)
+     *    return-void             ← 3 字（1 条）
+     *    try_end
+     * 5  catch 处理器: return-void  ← 也是 return-void（会被插入！）
+     * ```
+     * 所以**两个** return-void 都在 try 覆盖范围内/之后，插入后
+     * try 的 `insn_count` 必须从 4 变成 7（+3 字）。
+     */
+    fun hostTryWithReturn(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = 4,
+                insns = listOf(
+                    invokeStatic("Lt/Host;", "helper"),        // 3 字 @0
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // 1 字 @3
+                    ImmutableInstruction10x(Opcode.NOP),       // 1 字 @4
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // 1 字 @5（catch 块）
+                ),
+                debug = null,
+                tryBlocks = listOf(
+                    ImmutableTryBlock(0, 4, listOf(
+                        ImmutableExceptionHandler("Ljava/lang/Exception;", 5)
+                    ))
+                ),
+            ),
+        )
+    )
+
+    /** 只含 `helper()` 的极简 dex（没有可注入的目标方法，测「方法不存在」的分支）。 */
+    fun hostOnlyHelper(): ByteArray = build(listOf(method("Lt/Host;", "helper")))
+
+    /**
+     * `Lt/Host;` 里**没有 `<clinit>`**（只有 `helper` 与 `run`）——
+     * 测「往已有类里加一个 `<clinit>`」（[PoolInjector.AddMethodRequest]）。
+     *
+     * 这是 artifact-pipeline `--dex2c` 路径的真实场景：`mark-native` 要给
+     * 转译过的类插 `System.loadLibrary("nc")`，而实测样本 3 个转译类里
+     * **2 个没有 `<clinit>`**。
+     */
+    fun hostNoClinit(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method("Lt/Host;", "run", registers = 4),
+        )
+    )
+
+    /**
+     * `run()` 只有 **1 个寄存器**（实例方法的 `this`，`ins_size=1`）→
+     * **没有局部寄存器**。测 `tryInjectLoadLibrary` 的「插 `const-string v0`
+     * 会覆盖参数」拒绝分支（同 `inject-loadlib.py` 的 `no-local-register`）。
+     */
+    fun hostNoLocalRegisters(): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method("Lt/Host;", "run", registers = 1),
+        )
+    )
+
+    private fun build(methods: List<ImmutableMethod>): ByteArray {
+        val cls = ImmutableClassDef(
+            "Lt/Host;", 0x1, "Ljava/lang/Object;", null, null, null, null, methods,
+        )
+        val store = MemoryDataStore(64 * 1024)
+        DexPool.writeTo(store, ImmutableDexFile(Opcodes.forApi(21), listOf(cls)))
+        return store.data
+    }
+
+    /** 解析产物 dex（dexlib2 能读 = 结构自洽的第一道检查）。 */
+    fun parse(dex: ByteArray): com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile =
+        com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
+            .fromInputStream(DexOpcodes.forBytes(dex), dex.inputStream())
+
+    /** 取某方法的 code_item 偏移（首条指令的 instructionStart - 16）。 */
+    fun codeOff(dex: ByteArray, cls: String, name: String): Int {
+        val c = parse(dex).classes.first { it.type == cls }
+        val m = c.methods.first { it.name == name }
+        val first = m.implementation!!.instructions.first()
+            as com.android.tools.smali.dexlib2.dexbacked.instruction.DexBackedInstruction
+        return first.instructionStart - DexFormat.CODE_ITEM_HEADER
+    }
+
+    /** 取某方法 code_item 头里的 outs_size。 */
+    fun outsSize(dex: ByteArray, cls: String, name: String): Int {
+        val co = codeOff(dex, cls, name)
+        return DexBuffer(dex).u16(co + DexFormat.CI_OUTS_SIZE)
+    }
+
+    /** 取某方法 code_item 头里的 debug_info_off。 */
+    fun debugInfoOff(dex: ByteArray, cls: String, name: String): Int {
+        val co = codeOff(dex, cls, name)
+        return DexBuffer(dex).u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
+    }
+
+    /** 产物里某方法的指令列表（供断言「invoke 指向谁」）。 */
+    fun insns(dex: ByteArray, cls: String, name: String): List<Instruction> {
+        val c = parse(dex).classes.first { it.type == cls }
+        return c.methods.first { it.name == name }.implementation!!.instructions.toList()
+    }
+
+    /** 指令里的方法引用全名（`Lt/Ext;->a()V` 形态）；非引用指令返回 null。 */
+    fun refName(insn: Instruction): String? {
+        val ref = (insn as? com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction)
+            ?.reference as? com.android.tools.smali.dexlib2.iface.reference.MethodReference
+            ?: return null
+        return ref.definingClass + "->" + ref.name +
+            "(" + ref.parameterTypes.joinToString("") + ")" + ref.returnType
+    }
+}

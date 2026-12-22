@@ -10,3 +10,6 @@
 *.ipr
 *.iws
 .idea
+
+# DexPatcher 模块的构建产物
+/dexpatcher/build

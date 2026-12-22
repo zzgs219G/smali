@@ -1,1 +1,1 @@
-include 'util', 'dexlib2', 'baksmali', 'smali', 'dexlib2:accessorTestGenerator'
+include 'util', 'dexlib2', 'baksmali', 'smali', 'dexlib2:accessorTestGenerator', 'dexpatcher' // DexPatcher 合并入本仓（fork 增量，见 dexpatcher/README.md）
