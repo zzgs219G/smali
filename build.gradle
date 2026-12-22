@@ -94,11 +94,13 @@ subprojects {
         apply plugin: 'maven-publish'
         // apply plugin: 'signing'   ← 本 fork 关掉（见下面 signing 那段注释）
 
-        group = 'com.zzgs219'   // ← 本 fork 改动：上游是 com.android.tools.smali
+        // ⚠️ 本 fork 改动（上游是 group='com.android.tools.smali' + artifact='smali-'+name）：
+        //    · group 换成 com.zzgs219.smali —— 本仓所有模块同属一个命名空间，
+        //      在制品库里一眼看出是一个项目（且不与 Google 的坐标同名撞车）
+        //    · 去掉 'smali-' 前缀 —— group 里已经有 smali 了，再加就重复
+        //      （上游是因为 group 是 com.android.tools.smali、artifactId 才带前缀）
+        group = 'com.zzgs219.smali'
         def artifact = project.name
-        if (artifact != 'smali') {
-            artifact = 'smali-' + artifact
-        }
 
         publishing {
             publications {

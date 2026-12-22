@@ -12,7 +12,7 @@
 // 上游 `google/smali` 的 `dexlib2` 子模块只负责读/写 dex 的基础设施，本模块
 // 建在它之上（`api project(':dexlib2')`）。并进同一个仓库后，消费方只需
 // 一个坐标（+ 可选的 `-all` 归类 jar），不必再自己拼
-// `dexpatcher + kotlin-stdlib + smali-dexlib2` 三段 classpath。
+// `dexpatcher + kotlin-stdlib + dexlib2` 三段 classpath。
 // 上游文件一行不改 —— 除 `settings.gradle` 里那一行 `include 'dexpatcher'`。
 //
 // ── 与上游构建的差异（必须显式覆盖的原因）──
@@ -59,7 +59,7 @@ dependencies {
     // api 而非 implementation：`DexOpcodes.forBytes(): Opcodes` 让 dexlib2 的类型
     // 出现在本模块的公开签名里。
     // 用 project(':dexlib2') → 编的是**同仓源码**；发布后的 pom 会写成
-    // `com.zzgs219:smali-dexlib2:3.0.10`，消费方引 dexpatcher 一个坐标就自动
+    // `com.zzgs219.smali:dexlib2:3.0.10`，消费方引 dexpatcher 一个坐标就自动
     // 传递拉到我们 fork 的 dexlib2（不再是 Google Maven 那份）。
     api(project(":dexlib2"))
 

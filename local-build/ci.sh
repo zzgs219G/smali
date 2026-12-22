@@ -90,7 +90,7 @@ verify)
 
     echo
     echo "--- 不许沾 Android ---"
-    # 本库刻意只依赖 java.* / kotlin stdlib / smali-dexlib2，无 import android.*。
+    # 本库刻意只依赖 java.* / kotlin stdlib / dexlib2，无 import android.*。
     # 一旦引入 Android 依赖，java-library 就编不过了；这里再守一道「产物里没有 android 类」。
     if unzip -Z1 "$JAR" | grep -q '^android/'; then
         echo "❌ jar 里出现了 android/ 下的类"; exit 1
@@ -98,7 +98,7 @@ verify)
     echo "  ✅ 产物里没有 android/* 类"
 
     echo
-    echo "--- pom 依赖（应只有 smali-dexlib2 + kotlin-stdlib）---"
+    echo "--- pom 依赖（应只有 dexlib2 + kotlin-stdlib）---"
     POM="dexpatcher/build/publications/maven/pom-default.xml"
     [ -f "$POM" ] || { echo "❌ 没产出 pom：$POM"; exit 1; }
     deps=$(grep -o '<artifactId>[^<]*</artifactId>' "$POM" | sed 's|</\?artifactId>||g' | tail -n +2 | sort -u)
@@ -106,22 +106,22 @@ verify)
     # 用「前缀匹配」而不是 `grep -qx` 精确匹配：kotlin 的 stdlib 会有
     # kotlin-stdlib / kotlin-stdlib-jdk8 / kotlin-stdlib-common 等变体，
     # 精确匹配一旦插件把它们拆出来就会误报（review 提醒过）。
-    for want in smali-dexlib2 kotlin-stdlib; do
+    for want in dexlib2 kotlin-stdlib; do
         printf '%s\n' "$deps" | grep -q "^$want" || { echo "❌ pom 里缺依赖 $want"; exit 1; }
     done
     echo "  ✅ 依赖清单一致"
 
     echo
     echo "--- dexlib2 也必须发（dexpatcher 的 pom 依赖它）---"
-    # ⚠️ 本地文件名按 Gradle 模块名（dexlib2-3.0.10.jar），发布出去的
-    #    artifactId 才是 smali-dexlib2（上游 build.gradle 加的 'smali-' 前缀）。
     JAR2="dexlib2/build/libs/dexlib2-$DEXLIB2_VERSION.jar"
     [ -f "$JAR2" ] || { echo "❌ 没产出 jar：$JAR2"; exit 1; }
     echo "  ✅ $(basename "$JAR2") ($(du -b "$JAR2" | cut -f1) bytes)"
-    # pom 里写的 smali-dexlib2 版本必须与真发出去的那个一致
+    # pom 里写的 dexlib2 坐标（group:artifact:version）必须与真发出去的那个一致
+    grep -q "<groupId>$GROUP_ID</groupId>" "$POM" \
+        || { echo "❌ pom 里 dexlib2 的 groupId 不是 $GROUP_ID"; exit 1; }
     grep -q "<version>$DEXLIB2_VERSION</version>" "$POM" \
-        || { echo "❌ pom 里的 smali-dexlib2 版本不是 $DEXLIB2_VERSION"; exit 1; }
-    echo "  ✅ pom 依赖 smali-dexlib2:$DEXLIB2_VERSION"
+        || { echo "❌ pom 里的 dexlib2 版本不是 $DEXLIB2_VERSION"; exit 1; }
+    echo "  ✅ pom 依赖 $GROUP_ID:dexlib2:$DEXLIB2_VERSION"
 
     echo
     echo "--- 坐标（须等于 dexpatcher/version.env）---"
@@ -142,14 +142,14 @@ publish)
         echo "❌ 没有令牌：CNB_TOKEN（云端注入）或 gradle.properties 的 cnbArtifactsGradlePassword"
         exit 1
     fi
-    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION + $GROUP_ID:smali-dexlib2:$DEXLIB2_VERSION → maven-libs ==="
+    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION + $GROUP_ID:dexlib2:$DEXLIB2_VERSION → maven-libs ==="
     # ⚠️ 只发这两个模块（dexpatcher 依赖 dexlib2，两个必须一起发，否则消费方解析不到）。
     #    根 build.gradle 的 maven_release_projects 里还有 smali / baksmali / util ——
     #    那三个我们用不到，不发（少两个制品 + 少两个上游文件的构建负担）。
     ./gradlew --no-daemon :dexlib2:publish :dexpatcher:publish
     echo
     echo "=== 回读制品库确认可拉 ==="
-    for a in "$ARTIFACT_ID:$VERSION" "smali-dexlib2:$DEXLIB2_VERSION"; do
+    for a in "$ARTIFACT_ID:$VERSION" "dexlib2:$DEXLIB2_VERSION"; do
         art="${a%%:*}"; ver="${a##*:}"
         BASE="https://maven.cnb.cool/zzgs219/maven-libs/-/packages/$(echo "$GROUP_ID" | tr '.' '/')/$art"
         echo "--- $GROUP_ID:$art ---"
