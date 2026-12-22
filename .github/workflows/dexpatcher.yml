@@ -1,0 +1,152 @@
+name: dexpatcher · 构建 + 单测
+
+# dexpatcher 模块（DexPatcher 并入 smali fork 后的家）的回归门禁。
+#
+# 为什么单独一个 workflow：本仓是 google/smali 的 fork，上游没有 CI 配置；
+# CNB 侧有 .cnb.yml，但日常验证在 GitHub 上跑（用户 2026-12-23 决定）。
+#
+# ⚠️ 13 条测试需要真实 APK 样本（i.apk / o.apk / orig.apk / sample-release.apk
+#    / fixture-in.apk / n_orig.dex）。样本不入库（第三方 APK），
+#    没有样本时那 13 条会 assumeTrue 跳过 —— AGENTS 铁律 #2「skip 的测试 =
+#    没有这个测试」，所以这里**先从 artifact-pipeline 仓库下载样本**再跑。
+#    样本来源（已入库、公开可读）：
+#      https://github.com/zzgs219G/artifact-pipeline/blob/main/scripts/样本.apk
+#    sha256 287c25ca85a95bf0c61c5c13c2f15906d2c8d10b5fdebdc63591c3de1e5978ed
+#
+# 测试怎么找样本：dexpatcher/src/test/.../TestIo.kt 的 sample() ——
+#   顺序 = -Dsample.dir= → java.io.tmpdir（runner 上就是 /tmp）→ user.home → 仓库根 tmp/
+#   所以 step 里把样本放进 /tmp 即可（不用设 -Dsample.dir）。
+
+on:
+  push:
+    paths:
+      - 'dexpatcher/**'
+      - 'settings.gradle'
+      - 'build.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/dexpatcher.yml'
+  pull_request:
+    paths:
+      - 'dexpatcher/**'
+      - 'settings.gradle'
+      - 'build.gradle'
+      - 'gradle.properties'
+      - 'gradle/**'
+      - 'gradlew'
+      - '.github/workflows/dexpatcher.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: :dexpatcher:test（102 条）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 设置 JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          # 与 dexpatcher/build.gradle.kts 的 jvmTarget 17 对齐
+          java-version: '17'
+
+      - name: 设置 Gradle 缓存
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # 上游 gradle wrapper 是 8.14.9（git 里已锁）；这里只开缓存
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: 下载样本（13 条测试要它）
+        run: |
+          set -euo pipefail
+          SAMPLE_URL="https://raw.githubusercontent.com/zzgs219G/artifact-pipeline/main/scripts/%E6%A0%B7%E6%9C%AC.apk"
+          SAMPLE_SHA="287c25ca85a95bf0c61c5c13c2f15906d2c8d10b5fdebdc63591c3de1e5978ed"
+
+          # 样本放进 java.io.tmpdir（runner 上 = /tmp）—— TestIo.sample() 会先找它
+          mkdir -p /tmp
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/_sample.apk "$SAMPLE_URL"
+
+          echo "=== 校验 sha256（防下载到半个文件 / 上游改了样本）==="
+          GOT=$(sha256sum /tmp/_sample.apk | awk '{print $1}')
+          if [ "$GOT" != "$SAMPLE_SHA" ]; then
+            echo "❌ 样本 sha256 不符"
+            echo "   want=$SAMPLE_SHA"
+            echo "   got =$GOT"
+            exit 1
+          fi
+          echo "✅ 样本 sha256 一致: $GOT"
+
+          # 6 个名字（4 个 apk 直接是同一份样本；orig.apk 要 classes7.dex；n_orig.dex 是裸 dex）
+          for n in i.apk o.apk sample-release.apk fixture-in.apk; do
+            cp /tmp/_sample.apk "/tmp/$n"
+          done
+          python3 - <<'PY'
+          import zipfile
+          dex = zipfile.ZipFile('/tmp/_sample.apk').read('classes.dex')
+          open('/tmp/n_orig.dex', 'wb').write(dex)          # TryBlockRemapperTest 要裸 dex
+          with zipfile.ZipFile('/tmp/orig.apk', 'w', zipfile.ZIP_DEFLATED) as z:
+              z.writestr('classes7.dex', dex)               # Format3rcLayoutTest 读 classes7.dex
+          PY
+          rm -f /tmp/_sample.apk
+          ls -la /tmp/*.apk /tmp/n_orig.dex
+
+      - name: 编译 + 单测
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon :dexpatcher:test
+
+      - name: 汇总测试结果（数 skip —— 别信 BUILD SUCCESSFUL）
+        # AGENTS §1.2：`BUILD SUCCESSFUL` 里可能有 assumeTrue 跳过的用例。
+        # 这一步把「跑了多少 / 跳过多少 / 失败多少」打出来，并**断言 skip == 0**
+        # （样本已经在上了 → 13 条没有理由再跳）。
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          files = glob.glob('dexpatcher/build/test-results/test/*.xml')
+          if not files:
+              print('❌ 没有测试结果 xml（编译失败？）')
+              sys.exit(1)
+          tests = skipped = failures = errors = 0
+          skips = []
+          for f in files:
+              r = ET.parse(f).getroot()
+              tests += int(r.get('tests', 0))
+              skipped += int(r.get('skipped', 0))
+              failures += int(r.get('failures', 0))
+              errors += int(r.get('errors', 0))
+              for tc in r.iter('testcase'):
+                  if tc.find('skipped') is not None:
+                      skips.append(tc.get('classname', '').split('.')[-1] + ' :: ' + tc.get('name', ''))
+          print('tests=%d skipped=%d failures=%d errors=%d' % (tests, skipped, failures, errors))
+          for s in skips:
+              print('  SKIP', s)
+          if skipped:
+              print('❌ 有 %d 条被 assume 跳过 —— 样本没生效？' % skipped)
+              sys.exit(1)
+          if failures or errors:
+              print('❌ 有失败')
+              sys.exit(1)
+          print('✅ 全跑全绿（skipped=0）')
+          PY
+
+      - name: 上传测试报告（失败时看）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dexpatcher-test-results
+          path: dexpatcher/build/test-results/test/
+          if-no-files-found: ignore
+          retention-days: 7
