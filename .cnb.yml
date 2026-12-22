@@ -1,0 +1,91 @@
+# smali fork（含 dexpatcher 模块）— 云端构建与发布
+#
+# 抄自 DexPatcher 仓库的 .cnb.yml，只改了三处：
+#   1. ifModify 的路径：本仓是多模块，dexpatcher 的源码在 dexpatcher/** 下
+#   2. 注释里点明「只发 :dexpatcher」—— 上游那四个模块（smali/baksmali/dexlib2/util）
+#      的坐标是 com.android.tools.smali:*，**绝不能**往制品库推（会覆盖上游版本）
+#   3. 版本号来源 = dexpatcher/version.env（不是根 build.gradle 的 3.0.10）
+#
+# 结构照搬 xCrash/.cnb.yml 与 jian_box/.cnb/pipeline-package.yml：
+#
+# 1. **script 只写一行 `bash local-build/ci.sh <step>`** —— CNB 的 `script:`
+#    由 /bin/sh(dash) 执行，dash 不支持 `set -o pipefail`，多行之间也没有 set -e。
+#
+# 2. **发布默认关闭**：版本号是不可变契约，同版本号覆盖会让下游不知情地拿到
+#    不一样的东西。只有显式 `CNB_PUBLISH=1` 才推制品库。
+#
+# 3. **不配 push 触发**：推一次就烧一轮太浪费；日常用网页按钮或 API。
+#    PR 只跑「构建 + 校验」，不发布。
+#
+# 令牌：CNB_TOKEN 由平台注入（带 registry-package:rw），无需手配 secret。
+
+"**":
+  # ── 只构建 + 校验，不发布（日常验证）──
+  web_trigger_build: &build_only_job
+    - name: "构建 + 校验（不发布）"
+      runner:
+        cpus: 2
+      docker:
+        image: ubuntu:24.04
+        # volumes 必须在 pipeline 层，写在 stage 上无效（xCrash 踩过）。
+        # gradle-home：Gradle 发行包与依赖（首次数百 MB），同节点复用。
+        volumes:
+          - gradle-home:/root/.gradle:copy-on-write
+      stages: &build_only_stages
+        - name: 准备工具链
+          # ubuntu:24.04 没 JDK；本仓无 Android 依赖，apt 装 openjdk-17 即可。
+          # 这些 stage 不单独配 image:，所以和 pipeline 共用同一个容器，
+          # 装一次后面两个 stage 都能用（配了 image: 会起独立容器，装的东西看不到）。
+          script: bash local-build/ci.sh toolchain
+        - name: 构建 + 单测
+          script: bash local-build/ci.sh build
+        - name: 校验产物
+          script: bash local-build/ci.sh verify
+
+  api_trigger_build: *build_only_job
+
+  # ── 构建 + 校验 + 发布（会动制品库，谨慎）──
+  web_trigger_publish: &publish_job
+    - name: "构建并发布到 maven-libs"
+      runner:
+        cpus: 2
+      docker:
+        image: ubuntu:24.04
+        volumes:
+          - gradle-home:/root/.gradle:copy-on-write
+      stages:
+        - name: 准备工具链
+          script: bash local-build/ci.sh toolchain
+        - name: 构建 + 单测
+          script: bash local-build/ci.sh build
+        - name: 校验产物
+          script: bash local-build/ci.sh verify
+        - name: 发布到 CNB Maven 制品库
+          env:
+            # 显式授权：ci.sh 里没有这个变量就只打印「跳过发布」。
+            CNB_PUBLISH: "1"
+          script: bash local-build/ci.sh publish
+
+  api_trigger_publish: *publish_job
+
+  # ── PR 自动回归：构建 + 校验，不发布 ──
+  # `**` 匹配 PR 的目标分支；pull_request 是不可信事件（CNB_TOKEN 权限受限），
+  # 本流水线不发布（publish 要 CNB_PUBLISH=1，这里没设），不受影响。
+  pull_request:
+    - name: "PR 回归校验"
+      runner:
+        cpus: 2
+      docker:
+        image: ubuntu:24.04
+        volumes:
+          - gradle-home:/root/.gradle:copy-on-write
+      ifModify:
+        - "dexpatcher/**"
+        - "local-build/**"
+        - "settings.gradle"
+        - "build.gradle"
+        - "gradle.properties"
+        - "gradle/**"
+        - "gradlew"
+        - ".cnb*"
+      stages: *build_only_stages

@@ -1,0 +1,14 @@
+# 网页手动触发按钮（分支详情页显示）。event 名必须与 .cnb.yml 里的定义对应。
+#
+# 两个按钮刻意分开：日常验证不该有动制品库的能力。
+branch:
+  - buttons:
+      - name: 构建 + 校验（不发布）
+        description: 编译 + 单测 + 校验产物（依赖清单/坐标）。不动制品库。
+        event: web_trigger_build
+        isDefault: true
+
+      - name: 构建并发布到 maven-libs
+        description: ⚠️ 会发布到组织级制品库。发布前先改 local-build/version.env 的 VERSION，别覆盖同名版本。
+        event: web_trigger_publish
+        groupName: 发布（谨慎）
