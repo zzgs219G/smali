@@ -88,12 +88,24 @@ object FastInjector {
         //   `keepOriginalMetadata` 是 `!created && !spec.replaceBody`）。
         //   直接在这条路径上补 super 会与全量路径行为不一致。
 
-        // ── 粗筛二：方法不存在时要新建（要改 class_data_item，池注入不覆盖）──
+        // ── 粗筛二：方法不存在 → 新建（§1.3 ②，2026-12-23 支持了）──
+        //
+        // ⚠️ 在此之前这里直接 NotApplicable「需要全量写入来新建」→ 只能走
+        //    `DexCallInjector` 的 dexlib2 全量重写。
+        //    现在走 `PoolInjector.addMethods`（自研，改 class_data_item 追加项）。
+        //
+        // 语义对齐 `DexCallInjector`（它在 `created` 分支做的）：
+        //   · 方法体 = invoke-super（覆盖父类同名方法）+ 注入的 calls + 兜底 return
+        //   · ⚠️ invoke-super **不能省**：Activity/Application 的生命周期方法
+        //     不调父类 → 宿主状态机断裂（`DexCallInjector.buildSuperCall` 的注释）
+        //   · 没有父类（或父类是 Object）→ 不补 super，但**要给 warning**
+        //   · accessFlags = public（与 DexCallInjector 的 `ACCESS_PUBLIC` 一致）
         val header = DexPatcher.codeHeader(
             dexBytes, spec.ownerType, spec.methodName, spec.methodSignature
-        ) ?: return Result.NotApplicable(
-            "${spec.methodName}${spec.methodSignature} 不存在或无方法体，需要全量写入来新建"
         )
+        if (header == null) {
+            return createMethod(dexBytes, spec, onStage)
+        }
 
         // ── 粗筛三：带 try/catch 的方法 ──
         //
@@ -231,6 +243,144 @@ object FastInjector {
             )
             is PoolInjector.Result.Failed ->
                 Result.NotApplicable("增量写入失败：${patched.reason}")
+        }
+    }
+
+    /**
+     * §1.3 ②：目标方法**不存在** → 新建（走 `PoolInjector.addMethods`，自研）。
+     *
+     * 方法体（与 `DexCallInjector` 的 `created` 分支同语义）：
+     * ```
+     *   invoke-super {p0, ...}, <父类>-><同名同签名>   ← 生命周期方法必须调，否则宿主状态机断裂
+     *   <注入的 calls>
+     *   <兜底 return>
+     * ```
+     *
+     * ⚠️ 三条纪律：
+     * 1. **invoke-super 不能省** —— 判据：父类存在且不是 `Ljava/lang/Object;`。
+     *    拿不到父类（`superclassOf` 返回 null）→ 不补，但**必须 warning**
+     *    （悄悄产出「不调 super 的 onCreate」= 装上去就崩）。
+     * 2. **必须补兜底 return** —— 新建方法没有原指令，不补 → `missing return instruction`。
+     * 3. **accessFlags = public**（与 `DexCallInjector` 的 `ACCESS_PUBLIC` 一致）。
+     *
+     * 寄存器布局：`registers_size = ins_size = 参数寄存器数`（参数 = this + 形参），
+     * 没有局部寄存器 —— 注入的 calls 若引用了 `v` 族寄存器会在这里被拒绝
+     * （`InstructionEncoder` 按 `registersSize - insSize` 换算 p 族，算出负数就报错）。
+     */
+    private fun createMethod(
+        dexBytes: ByteArray,
+        spec: DexCallInjector.Spec,
+        onStage: ((String) -> Unit)?,
+    ): Result {
+        if (spec.calls.isEmpty()) return Result.NotApplicable("没有要插入的调用")
+
+        val sig = spec.methodSignature
+        val ret = sig.substringAfterLast(')')
+        // 参数列表：`(Landroid/os/Bundle;)V` → [Landroid/os/Bundle;]
+        val params = SmaliCallParser.parseAll("invoke-static {}, Lx;->y$sig")
+            .first.firstOrNull()?.paramTypes
+            ?: return Result.NotApplicable("方法签名解析失败：$sig")
+
+        // registers_size = ins_size = 1（this）+ 形参个数。没有局部寄存器。
+        val regCount = 1 + params.size
+        val insSize = regCount
+
+        val warnings = mutableListOf<String>()
+        val encoded = mutableListOf<Short>()
+        val methodIdxWords = ArrayList<Int>()
+
+        // ── invoke-super（父类存在且不是 Object）──
+        val superType = DexPatcher.superclassOf(dexBytes, spec.ownerType)
+        if (superType == null) {
+            warnings += "未能确定父类（${spec.ownerType}），新建的方法不会调用 super，" +
+                "若父类有必须逻辑需自行处理"
+        } else if (superType != "Ljava/lang/Object;") {
+            // invoke-super/range：p 区从 0 起（没有局部寄存器 → p0 就是 v0）
+            val kind = SmaliCallParser.Kind.SUPER
+            val call = SmaliCallParser.Call(
+                kind = kind,
+                rangeForm = false,   // 由 InstructionEncoder 自己判 35c/3rc
+                registers = (0 until regCount).map { "p$it" },
+                owner = superType, name = spec.methodName,
+                paramTypes = params, returnType = ret,
+                raw = "invoke-super {p0..}, $superType->${spec.methodName}$sig",
+            )
+            when (val r = InstructionEncoder.encode(call, InstructionEncoder.PLACEHOLDER, regCount, insSize)) {
+                is InstructionEncoder.Result.Ok -> {
+                    methodIdxWords += encoded.size + r.methodIdxWord
+                    encoded += r.insns.toList()
+                }
+                is InstructionEncoder.Result.Failed ->
+                    return Result.NotApplicable("super 调用编码失败：${r.reason}")
+            }
+        } // superType == Object → 不补 super（Object 没有同名方法可调）
+
+        // ── 注入的 calls ──
+        val refs = ArrayList<PoolInjector.MethodRefRequest>()
+        // super 调用若占了 refs[0]，注入的 calls 从 1 开始（下面按顺序 append）
+        if (methodIdxWords.isNotEmpty()) {
+            refs += PoolInjector.MethodRefRequest(superType!!, spec.methodName, params, ret)
+        }
+        for (call in spec.calls) {
+            if (call.registers.any { it.startsWith("v") }) {
+                warnings += "引用了 v 寄存器（${call.registers.joinToString()}）：" +
+                    "新建方法没有局部寄存器（registers_size=$regCount），" +
+                    "v 族会越界或覆盖参数"
+            }
+            when (val r = InstructionEncoder.encode(call, InstructionEncoder.PLACEHOLDER, regCount, insSize)) {
+                is InstructionEncoder.Result.Ok -> {
+                    methodIdxWords += encoded.size + r.methodIdxWord
+                    encoded += r.insns.toList()
+                }
+                is InstructionEncoder.Result.Failed ->
+                    return Result.NotApplicable("指令编码失败：${r.reason}")
+            }
+            refs += PoolInjector.MethodRefRequest(call.owner, call.name, call.paramTypes, call.returnType)
+        }
+
+        // ── 兜底 return ──
+        encoded += when (ret) {
+            "V" -> listOf(0x000e.toShort())
+            "Z", "B", "S", "C", "I" -> listOf(0x000f.toShort())
+            "J", "D" -> listOf(0x0010.toShort())
+            else -> listOf(0x0011.toShort())
+        }
+        if (ret != "V") {
+            warnings += "新建方法返回 $ret：没有返回值来源，现返回 0/null"
+        }
+
+        val added = PoolInjector.addMethods(
+            dexBytes,
+            listOf(
+                PoolInjector.AddMethodRequest(
+                    className = spec.ownerType,
+                    method = PoolInjector.NewMethod(
+                        name = spec.methodName,
+                        paramTypes = params,
+                        returnType = ret,
+                        accessFlags = 0x1,                       // public（同 DexCallInjector）
+                        insns = encoded.toShortArray(),
+                        methodIdxWords = methodIdxWords,
+                        methodIdxRefs = methodIdxWords.indices.toList(),
+                        stringIdxWords = null,
+                        stringIdxRefs = null,
+                        tries = null,
+                    ),
+                )
+            ),
+            onStage = onStage,
+            strings = emptyList(),
+            extraRefs = refs,
+        )
+        return when (added) {
+            is PoolInjector.Result.Ok -> Result.Injected(
+                dex = added.dex,
+                injectedCount = spec.calls.size,
+                warnings = warnings,
+                note = "新建方法 + 注入：${dexBytes.size} → ${added.dex.size} 字节 ｜ ${added.note}",
+            )
+            is PoolInjector.Result.Failed ->
+                Result.NotApplicable("新建方法失败：${added.reason}")
         }
     }
 

@@ -11,7 +11,7 @@
 code_item / class_data_item（或重建索引段）→ 原位改几个 4 字节指针 →
 重写 map_list → 重算 checksum/signature。
 
-公开能力（均已在真实 dex 上验过，详见 [docs/待办.md](docs/待办.md)）：
+公开能力（均已在真实 dex 上验过，详见 [docs/历史变更.md](docs/历史变更.md)）：
 
 | 入口 | 干嘛 |
 |---|---|
@@ -100,8 +100,10 @@ CNB_PUBLISH=1 bash local-build/ci.sh publish     # 需 CNB_TOKEN
 | 文档 | 内容 |
 |---|---|
 | [AGENTS.md](AGENTS.md) | **给 AI/维护者的铁律**（改代码前先读）：验证、ART 约束、发布纪律 |
-| [docs/待办.md](docs/待办.md) | **交接文档**（现状 / 下一步 / 实测数据 / 卡点） |
-| [docs/流程文档.md](docs/流程文档.md) | 项目树、构建/测试/发布流程、改动记录 |
+| [docs/待办.md](docs/待办.md) | **交接文档** —— 只记**还没做的**（下一步 / 卡点） |
+| [docs/历史变更.md](docs/历史变更.md) | 版本史 / 已做的 / 实测数据 / 消费方状态 / 手工链 |
+| [docs/报错历史.md](docs/报错历史.md) | 踩过的坑（别再踩） |
+| [docs/流程文档.md](docs/流程文档.md) | 项目树、构建/测试/发布流程 |
 | [docs/架构文档.md](docs/架构文档.md) | 分层架构 + 增量写法审核 + 完整设计方案（L0–L4） |
 | [docs/发布流程.md](docs/发布流程.md) | 制品坐标、发布入口、发布后验证、下游接入、常见问题 |
 

@@ -855,6 +855,19 @@ internal object PoolInjector {
                 if (v < 0) {
                     // 复用旧条目：取它经重映射后的位置
                     val oldIdx = -v - 1
+                    // ⚠️ 2026-12-23 修：`oldIdx` 越界时**不许** ArrayIndexOutOfBounds
+                    //    （原先直接炸，报 `Index 0 out of bounds for length 0`）。
+                    //    那个 `-1` 是 newMethodIdxByRef 的**初值**（`IntArray(n){-1}`）——
+                    //    若某条 ref 既没命中 existingAt、也没被 addedEntries 的 ris 覆盖，
+                    //    它的值会一直是 -1 → oldIdx = 0 → 越界。
+                    //    现在如实报出来（而不是崩）。
+                    if (oldIdx !in methodIndexMap.indices) {
+                        return Result.Failed(
+                            "第 $ri 条 method ref 的 method_idx 算不出来" +
+                                "（v=$v → oldIdx=$oldIdx，而旧 method 池只有 ${methodIndexMap.size} 条）。" +
+                                "这通常意味着 dex 里方法池为空 / 该 ref 没被登记进 addedEntries"
+                        )
+                    }
                     newMethodIdxByRef[ri] = methodIndexMap[oldIdx]
                 }
             }
@@ -2061,6 +2074,25 @@ internal object PoolInjector {
                 addMethodsByClass.keys.forEach { cn ->
                     if (cn !in existingClassNames) {
                         return Result.Failed("要加方法的类 $cn 在 dex 里不存在（addMethods 的类名写错了？）")
+                    }
+                }
+                // ⚠️ 2026-12-23 修（实测踩到）：「类存在但**没有 class_data**」
+                //    （class_data_off == 0，即方法/字段都为空的类）。
+                //    下面 sec.classDefs.forEach 里是 `if (old == 0L) return@forEach`
+                //    → 会**静默跳过**，方法一条没加、返回的却是 Result.Ok。
+                //    「静默无效」是最坏的一种：调用方以为成功了。
+                //    这里提前拦住并报错（要给它加 class_data 得走「新建 class_data」
+                //    的分支，那是另一件事 —— 至少不能假装成功）。
+                sec.classDefs.forEach { cd ->
+                    if (cd.classDataOff != 0L) return@forEach
+                    val clsName = oldTypeName(cd.classIdx)
+                    if (addMethodsByClass.containsKey(clsName)) {
+                        return Result.Failed(
+                            "要给 $clsName 加方法，但它在 dex 里**没有 class_data**" +
+                                "（class_data_off=0：字段/方法都是空的）。" +
+                                "当前实现不支持给这种类加 class_data —— 请先给它加一个字段或方法，" +
+                                "或用 DexClassBuilder 走「新建类」的路"
+                        )
                     }
                 }
             }

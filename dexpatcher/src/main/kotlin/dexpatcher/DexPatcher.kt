@@ -409,6 +409,27 @@ object DexPatcher {
         DexBuffer(dexBytes).u16(codeOff + DexFormat.CI_TRIES_SIZE) > 0
     }.getOrDefault(true)
 
+    /**
+     * 取某个类的**父类描述符**（`Landroid/app/Application;` 形态）。
+     *
+     * 用途（2026-12-23，§1.3 ②）：`FastInjector.tryInject` 在「目标方法不存在 →
+     * 要新建」时得知道父类 —— 生命周期方法不调 `invoke-super` 会让宿主状态机
+     * 断裂（与 `DexCallInjector.buildSuperCall` 同一条纪律）。
+     *
+     * `superclass_idx` 是 `NO_INDEX`（0xFFFFFFFF）时返回 null（`Object` 自己 /
+     * 接口）。`class_def` 找不到也返回 null。
+     */
+    fun superclassOf(dexBytes: ByteArray, classType: String): String? {
+        val src = DexBuffer(dexBytes)
+        if (runCatching { validateHeader(src) }.isFailure) return null
+        val classDefOff = findClassDef(src, classType) ?: return null
+        return runCatching {
+            val idx = src.u32(classDefOff + DexFormat.CD_SUPERCLASS_IDX).toInt()
+            if (idx == -1) return null
+            typeDescriptorOf(src, idx)
+        }.getOrNull()
+    }
+
 
     // ────────────────────────── 校验 ──────────────────────────
 

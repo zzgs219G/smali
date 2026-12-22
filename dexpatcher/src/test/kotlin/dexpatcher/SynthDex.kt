@@ -208,12 +208,37 @@ internal object SynthDex {
     )
 
     /** 内部构建器（测试可以调，如 ReplaceBodyTest 要造「返回 I 的方法」）。 */
-    internal fun build(methods: List<ImmutableMethod>): ByteArray {
-        val cls = ImmutableClassDef(
-            "Lt/Host;", 0x1, "Ljava/lang/Object;", null, null, null, null, methods,
+    internal fun build(methods: List<ImmutableMethod>): ByteArray =
+        build("Lt/Host;", "Ljava/lang/Object;", methods)
+
+    /**
+     * 带自定义**父类**的 dex 构建器（2026-12-23 加，给「新建方法要补 invoke-super」用）。
+     *
+     * @param clsType  这个类的描述符（`Lt/Sub;`）
+     * @param superType 它的父类（`Lt/Host;`）—— 必须**也在同一个 dex 里**，
+     *                  否则 `PoolInjector` 登记 type 时会把它当新类型塞进去（能跑，但不是本用例想要的）。
+     */
+    internal fun build(
+        clsType: String,
+        superType: String,
+        methods: List<ImmutableMethod>,
+        superMethods: List<ImmutableMethod> = emptyList(),
+    ): ByteArray {
+        val classes = mutableListOf<ImmutableClassDef>()
+        if (superMethods.isNotEmpty() || superType != "Ljava/lang/Object;") {
+            classes += ImmutableClassDef(
+                superType, 0x1, "Ljava/lang/Object;", null, null, null, null,
+                if (superMethods.isNotEmpty()) superMethods else listOf(method(superType, "ctor")),
+            )
+        }
+        // ⚠️ `methods` 传空 → 这个类**没有 class_data_item**（`class_data_off == 0`）。
+        //    **2026-12-23 起 `addMethods` 对这种情况报 Failed**（原先静默跳过，是个 bug）。
+        //    要测「加方法能成」的用例得自己给类放一个方法（让它有 class_data）。
+        classes += ImmutableClassDef(
+            clsType, 0x1, superType, null, null, null, null, methods,
         )
         val store = MemoryDataStore(64 * 1024)
-        DexPool.writeTo(store, ImmutableDexFile(Opcodes.forApi(21), listOf(cls)))
+        DexPool.writeTo(store, ImmutableDexFile(Opcodes.forApi(21), classes))
         return store.data
     }
 

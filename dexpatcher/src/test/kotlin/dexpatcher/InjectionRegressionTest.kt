@@ -406,14 +406,21 @@ class InjectionRegressionTest {
 
     /** 目标方法不存在 → NotApplicable（需要新建方法，得走全量）。 */
     @Test
-    fun `目标方法不存在时返回 NotApplicable`() {
+    fun `目标方法不存在时走增量新建（0_2_0 起不再 NotApplicable）`() {
+        // ⚠️ 2026-12-23 改：§1.3 ② 做了 —— 方法不存在不再退回 DexCallInjector 全量。
+        //    现在走 `PoolInjector.addMethods` 新建（自研）。
         val dex = SynthDex.host()
         val spec = DexCallInjector.Spec(
             "Lt/Host;", "noSuchMethod", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )
         val r = FastInjector.tryInject(dex, spec)
-        assertTrue("应返回 NotApplicable，实际：$r", r is FastInjector.Result.NotApplicable)
+        assertTrue("应走增量新建了，实际：$r", r is FastInjector.Result.Injected)
+        val out = (r as FastInjector.Result.Injected).dex
+        val insns = SynthDex.insns(out, "Lt/Host;", "noSuchMethod")
+        // 父类是 Object → 不补 super；所以 = 1 条 invoke + 1 条 return
+        assertTrue("至少要有注入的 invoke 和兜底 return", insns.size >= 2)
+        assertEquals("末条应是 return-void", "return-void", insns.last().opcode.name)
     }
 
     /** 注入是幂等的：同一 spec 跑两遍，产物都能解析，且调用各出现一次。 */
