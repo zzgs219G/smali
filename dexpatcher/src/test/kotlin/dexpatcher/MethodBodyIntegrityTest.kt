@@ -50,9 +50,8 @@ class MethodBodyIntegrityTest {
 
     @Test
     fun `注入前后除目标方法外，所有方法体与 debug 信息一致`() {
-        val orig = File(System.getProperty("user.home"), "o.apk")
-        val inj = File(System.getProperty("user.home"), "i.apk")
-        org.junit.Assume.assumeTrue("缺少对比样本", orig.isFile && inj.isFile)
+        val orig = TestIo.requireSample("o.apk")
+        val inj = TestIo.requireSample("i.apk")
 
         val before = collect(load(orig, "classes.dex"))
         val after = collect(load(inj, "classes.dex"))

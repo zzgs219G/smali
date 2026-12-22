@@ -72,11 +72,12 @@ Gradle wrapper 是 **8.14.9**（上游 8.5）：Kotlin 2.5.0 的 gradle 插件�
 
 ```bash
 cd <smali fork 根>
-./gradlew :dexpatcher:test --no-daemon   # 102 条，13 条依赖外部样本会 skip
+./gradlew :dexpatcher:test --no-daemon   # 102 条（样本在 $TMPDIR 时 skipped=0）
 ```
 
-⚠️ `./gradlew test` 的 `OK` 里有 13 条是 `assumeTrue` 跳过（依赖 `~/i.apk`
-等样本）。新增测试不许再依赖外部样本 —— 用 `SynthDex.host()` 合成。
+⚠️ 样本不在时会 `assumeTrue` 跳过 13 条（找 `TestIo.sample()`：`-Dsample.dir=` →
+`java.io.tmpdir` → `user.home` → 仓库根 `tmp/`）。把样本拷到 `$PREFIX/tmp/` 后
+实测 **102 条全跑、skipped=0**。新增测试不许再依赖外部样本 —— 用 `SynthDex.host()` 合成。
 
 本机（手机）不要跑 gradle —— 用 kotlinc 手编，命令见 [AGENTS.md](AGENTS.md) §1.1。
 

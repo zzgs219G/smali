@@ -17,7 +17,8 @@ import java.util.zip.ZipFile
  * 1. `checksum`（Adler32，覆盖 12..end）
  * 2. `signature`（SHA-1，覆盖 32..end）
  * 3. `data_off` / 各段 offset 必须 4 字节对齐
- * 4. `map_list` 必须按 type 升序
+ * 4. `map_list` 各项的 offset 必须**严格递增**（ART 的 `CheckMap`）
+ *    ⚠️ 不是"type 升序" —— 原版 dex 自己就是 type 乱序的（2026-12-23 修正）
  */
 class DexStructuralIntegrityTest {
 
@@ -26,8 +27,7 @@ class DexStructuralIntegrityTest {
 
     @Test
     fun `注入产物的校验和与对齐必须合法`() {
-        val inj = File(System.getProperty("user.home"), "i.apk")
-        org.junit.Assume.assumeTrue("缺少 i.apk", inj.isFile)
+        val inj = TestIo.requireSample("i.apk")
         val d = load(inj)
 
         fun u32(at: Int) = DexBuffer(d).u32(at)
@@ -57,17 +57,26 @@ class DexStructuralIntegrityTest {
             assertTrue("$name 的 offset($off) 越界", off < d.size)
         }
 
-        // 4. map_list 按 type 升序
+        // 4. map_list 的 offset 必须严格递增（ART 的 `CheckMap` 查的就是这个）
+        //
+        // ⚠️ 2026-12-23 修正：原来这条断言写的是「type 必须升序」—— **错的**。
+        //    ART 的 `CheckMap` 只要求 offset 严格递增，不查 type 顺序；
+        //    原版 dex 自己就是 offset 序、type 乱序（实测那个真实样本：
+        //    18 项里 offset 非递增 0 项、type 非递增 5 项）。
+        //    见 DexSectionLayout.appendMap 的注释（:185-186）。
         val mapOff = u32(0x34).toInt()
         val count = u32(mapOff).toInt()
-        var prev = -1
+        var prevOff = -1L
         repeat(count) { i ->
             val o = mapOff + 4 + i * 12
             val type = DexBuffer(d).u16(o)
-            assertTrue("map_list 第 $i 项 type=0x${type.toString(16)} < $prev，未升序", type > prev)
-            prev = type
-            // 每项的 offset 也要对齐且越界
             val itemOff = u32(o + 8)
+            assertTrue(
+                "map_list 第 $i 项 (type=0x${type.toString(16)}) 的 offset($itemOff) " +
+                    "未严格递增（上一项 $prevOff）—— ART 的 CheckMap 会拒收",
+                itemOff > prevOff,
+            )
+            prevOff = itemOff
             assertTrue("map type=0x${type.toString(16)} 的 offset($itemOff) 越界", itemOff <= d.size)
         }
 

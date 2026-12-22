@@ -8,6 +8,53 @@ import java.io.InputStream
 /** 本地 JVM 测试用的最小 IO 封装（注入核心不含 Android API，可直接在此验证）。 */
 internal object TestIo {
 
+    /**
+     * 找外部样本文件（`i.apk` / `o.apk` / `orig.apk` / `sample-release.apk` /
+     * `fixture-in.apk` / `n_orig.dex` …）。
+     *
+     * ── 为什么要这个函数（2026-12-23 并入 smali fork 时加）──
+     * 原先 8 个测试类各自写 `File(System.getProperty("user.home"), "i.apk")`。
+     * 样本（真实 APK）不进 git，所以 CI / 换机后一律 `assumeTrue` 跳过 ——
+     * 102 条测试里 13 条**从来没跑过**（AGENTS 铁律 #2：skip 的测试 = 没有这个测试）。
+     *
+     * 现在按顺序找（**先 tmpdir**）：
+     *   1. `-Dsample.dir=<dir>` / `SAMPLE_DIR=<dir>`（显式指定）
+     *   2. `java.io.tmpdir`（Termux = `$PREFIX/tmp`；Linux = `/tmp`）
+     *   3. `user.home`（旧位置，兼容）
+     *   4. 仓库根 `tmp/`
+     *
+     * 放样本的方法（本机）：
+     *   cp ../artifact-pipeline/scripts/样本.apk $PREFIX/tmp/i.apk     # 等 4 个名字
+     * 或直接 `-Dsample.dir=` 指一个已放好样本的目录。
+     *
+     * @return 找到的文件；找不到返回 null（调用方照旧 `assumeTrue` 跳过）
+     */
+    fun sample(name: String): File? {
+        val explicit = System.getProperty("sample.dir") ?: System.getenv("SAMPLE_DIR")
+        val dirs = buildList {
+            if (explicit != null) add(File(explicit))
+            System.getProperty("java.io.tmpdir")?.let { add(File(it)) }
+            System.getProperty("user.home")?.let { add(File(it)) }
+            add(File("tmp"))        // 仓库根（`./gradlew :dexpatcher:test` 的 cwd 是仓库根）
+            add(File("../tmp"))     // 模块目录下跑（cwd = dexpatcher/）
+        }
+        return dirs.map { File(it, name) }.firstOrNull { it.isFile }
+    }
+
+    /**
+     * 同 [sample] 但**找不到就 assumeTrue 跳过**（返回非空的 File，调用方不用再判空）。
+     * 跳过会在报告里留 `Assumption failed` 计数 —— 不会把"没测"伪装成"测过了"。
+     */
+    fun requireSample(name: String): File =
+        sample(name) ?: run {
+            org.junit.Assume.assumeTrue(
+                "缺少样本 $name（放到 java.io.tmpdir / user.home / 仓库根 tmp/，" +
+                    "或用 -Dsample.dir=<目录> 指定）",
+                false,
+            )
+            error("unreachable")
+        }
+
     fun readEntry(apk: File, name: String): ByteArray? {
         java.util.zip.ZipFile(apk).use { zip ->
             val e = zip.getEntry(name) ?: return null

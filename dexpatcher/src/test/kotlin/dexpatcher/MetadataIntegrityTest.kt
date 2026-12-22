@@ -64,9 +64,8 @@ class MetadataIntegrityTest {
 
     @Test
     fun `注入前后所有类的 kotlin Metadata 内容一致`() {
-        val orig = File(System.getProperty("user.home"), "o.apk")
-        val inj = File(System.getProperty("user.home"), "i.apk")
-        org.junit.Assume.assumeTrue("缺少对比样本 o.apk / i.apk", orig.isFile && inj.isFile)
+        val orig = TestIo.requireSample("o.apk")
+        val inj = TestIo.requireSample("i.apk")
 
         val before = collectMetadata(loadDex(orig, "classes.dex"))
         val after = collectMetadata(loadDex(inj, "classes.dex"))

@@ -13,7 +13,7 @@ import java.util.zip.ZipFile
 class TryBlockRemapperTest {
 
     private fun load(name: String): ByteArray =
-        File(System.getProperty("user.home"), name).takeIf { it.isFile }?.readBytes() ?: ByteArray(0)
+        TestIo.sample(name)?.readBytes() ?: ByteArray(0)
 
     @Test
     fun `重写后的 handler_off 能定位到 handler`() {

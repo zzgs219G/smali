@@ -29,8 +29,7 @@ class Format3rcLayoutTest {
 
     @Test
     fun `起始寄存器在第三个字`() {
-        val apk = File(System.getProperty("user.home"), "orig.apk")
-        org.junit.Assume.assumeTrue("没有 orig.apk 样本", apk.isFile)
+        val apk = TestIo.requireSample("orig.apk")
         val dex = ZipFile(apk).use { z ->
             z.getInputStream(z.getEntry("classes7.dex")).use { it.readBytes() }
         }

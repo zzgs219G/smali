@@ -23,9 +23,7 @@ import java.util.zip.ZipFile
 class DebugInfoRemapperTest {
 
     private fun targetDex(): ByteArray? {
-        val home = System.getProperty("user.home") ?: return null
-        val apk = File("$home/fixture-in.apk")
-        if (!apk.isFile) return null
+        val apk = TestIo.sample("fixture-in.apk") ?: return null
         return ZipFile(apk).use { z ->
             z.entries().toList()
                 .map { it.name }

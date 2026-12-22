@@ -46,7 +46,7 @@ class PoolInjectorTest {
             add(File("build/outputs/apk/release/app-release-unsigned.apk"))
             add(File("app/build/outputs/apk/release/app-release-unsigned.apk"))
             add(File("../app/build/outputs/apk/release/app-release-unsigned.apk"))
-            System.getProperty("user.home")?.let { add(File(it, "sample-release.apk")) }
+            TestIo.sample("sample-release.apk")?.let { add(it) }
             add(File("sample-release.apk"))
             add(File("../sample-release.apk"))
             add(File("build/outputs/apk/debug/app-debug.apk"))

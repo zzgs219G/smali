@@ -40,7 +40,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 | # | 铁律 | 违反的代价 |
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。`./gradlew test` 的 `OK` 里有 13 条是 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 102 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -120,8 +120,13 @@ java ... org.junit.runner.JUnitCore <类...>    # 打印 OK (102 tests)
 ```java
 public void testAssumptionFailure(Failure f) { skipped++; }
 ```
-`started=102 skipped=13 failed=0` —— 这才是真相（13 条依赖 `~/i.apk` 等外部样本，
+`started=102 skipped=13 failed=0` —— 这才是真相（13 条依赖 `i.apk` 等外部样本，
 样本不在 → 跳过）。**新增的测试不许再依赖外部样本**（用 `SynthDex.host()` 合成）。
+
+⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
+`java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex`）后 **102 条全跑、skipped=0**（实测）
+—— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）
 

@@ -17,8 +17,7 @@ class InstructionStartSemanticsTest {
 
     @Test
     fun `instructionStart 指向指令的 opcode 字`() {
-        val apk = File(System.getProperty("user.home"), "sample-release.apk")
-        org.junit.Assume.assumeTrue("没有样本", apk.isFile)
+        val apk = TestIo.requireSample("sample-release.apk")
         val dex = ZipFile(apk).use { z ->
             z.getInputStream(z.getEntry("classes.dex")).use { it.readBytes() }
         }
@@ -34,6 +33,13 @@ class InstructionStartSemanticsTest {
                 val impl = m.implementation ?: continue
                 for (insn in impl.instructions) {
                     val backed = insn as? DexBackedInstruction ?: continue
+                    // ⚠️ 2026-12-23 修正：payload 伪指令（packed-switch-payload /
+                    //    sparse-switch-payload / fill-array-data-payload，opcode 值
+                    //    0x100~0x300）**不是真的指令字** —— 它们的"首字"是
+                    //    `ident | (size << 16)`，低 8 位不可能是 opcode。
+                    //    原测试把它们也算进去，在真实样本上必然挂
+                    //    （实测 19994/20000 匹配，6 条全是 payload）。
+                    if (insn.opcode.name.endsWith("-payload")) continue
                     val start = backed.instructionStart
                     if (start <= 0 || start + 1 >= dex.size) continue
                     val word = (dex[start].toInt() and 0xFF) or

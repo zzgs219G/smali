@@ -23,8 +23,7 @@ class MapOffsetValidityTest {
 
     @Test
     fun `map 每项的 offset 指向合法数据`() {
-        val inj = File(System.getProperty("user.home"), "i.apk")
-        org.junit.Assume.assumeTrue("缺少 i.apk", inj.isFile)
+        val inj = TestIo.requireSample("i.apk")
         val d = ZipFile(inj).use { z -> z.getInputStream(z.getEntry("classes.dex")).use { it.readBytes() } }
         val buf = DexBuffer(d)
 
