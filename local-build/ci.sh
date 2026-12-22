@@ -27,6 +27,10 @@ REPO=$(cd "$HERE/.." && pwd)
 # 版本号/坐标的单一数据源 = dexpatcher/version.env（与 DexPatcher 仓库同一份）。
 # ⚠️ 不是根 build.gradle 的 `version = '3.0.10'` —— 那是上游 smali 的版本。
 . "$HERE/../dexpatcher/version.env"
+# dexlib2 的版本 = 根 build.gradle 的 `version = '3.0.10'`（上游 smali 的版本号）。
+# 从那里抽，避免两处各写一份（抽不到即退出，别默默用空值）。
+DEXLIB2_VERSION=$(sed -n "s/^version = '\(.*\)'$/\1/p" "$REPO/build.gradle" | head -1)
+[ -n "$DEXLIB2_VERSION" ] || { echo "❌ 抽不到根 build.gradle 的 version"; exit 1; }
 
 step="${1:-}"
 
@@ -66,12 +70,13 @@ toolchain)
 
 build)
     echo "=== 编译 + 单测（dexpatcher $VERSION）==="
-    # 只跑 :dexpatcher（上游 smali/dexlib2 自己的测试要 mockito / 真实 dex 夹具，
-    # 与本模块无关；它们的编译由 :dexpatcher 的 project(':dexlib2') 依赖带起来）。
-    # generatePomFileForMavenPublication：verify 要校验 pom，顺带在 build 阶段生成
+    # 只跑 :dexpatcher 的测试（上游 smali/dexlib2 自己的测试要 mockito / 真实 dex
+    # 夹具，与本模块无关；dexlib2 的编译由 project(':dexlib2') 依赖带起来）。
+    # generatePomFileFor*：verify 要校验 pom，顺带在 build 阶段生成
     # （publish 任务会自己再生成一次，这里只是为了让 verify 不依赖网络）。
     ./gradlew --no-daemon clean \
-        :dexpatcher:test :dexpatcher:jar :dexpatcher:generatePomFileForMavenPublication
+        :dexpatcher:test :dexpatcher:jar :dexpatcher:generatePomFileForMavenPublication \
+        :dexlib2:jar :dexlib2:generatePomFileForMavenJavaPublication
     ;;
 
 verify)
@@ -107,6 +112,18 @@ verify)
     echo "  ✅ 依赖清单一致"
 
     echo
+    echo "--- dexlib2 也必须发（dexpatcher 的 pom 依赖它）---"
+    # ⚠️ 本地文件名按 Gradle 模块名（dexlib2-3.0.10.jar），发布出去的
+    #    artifactId 才是 smali-dexlib2（上游 build.gradle 加的 'smali-' 前缀）。
+    JAR2="dexlib2/build/libs/dexlib2-$DEXLIB2_VERSION.jar"
+    [ -f "$JAR2" ] || { echo "❌ 没产出 jar：$JAR2"; exit 1; }
+    echo "  ✅ $(basename "$JAR2") ($(du -b "$JAR2" | cut -f1) bytes)"
+    # pom 里写的 smali-dexlib2 版本必须与真发出去的那个一致
+    grep -q "<version>$DEXLIB2_VERSION</version>" "$POM" \
+        || { echo "❌ pom 里的 smali-dexlib2 版本不是 $DEXLIB2_VERSION"; exit 1; }
+    echo "  ✅ pom 依赖 smali-dexlib2:$DEXLIB2_VERSION"
+
+    echo
     echo "--- 坐标（须等于 dexpatcher/version.env）---"
     grep -E '<(groupId|artifactId|version)>' "$POM" | head -3
     grep -q "<version>$VERSION</version>" "$POM" || { echo "❌ pom 版本号与 VERSION 不一致"; exit 1; }
@@ -125,17 +142,21 @@ publish)
         echo "❌ 没有令牌：CNB_TOKEN（云端注入）或 gradle.properties 的 cnbArtifactsGradlePassword"
         exit 1
     fi
-    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION → maven-libs ==="
-    # ⚠️ 只发布 :dexpatcher 一个模块。根 build.gradle 的 maven_release_projects
-    # 里还有 smali / baksmali / dexlib2 / util —— 那四个的坐标是上游的
-    # com.android.tools.smali:*，本 fork **绝不能**往那儿推（会覆盖上游版本）。
-    ./gradlew --no-daemon :dexpatcher:publish
+    echo "=== 发布 $GROUP_ID:$ARTIFACT_ID:$VERSION + $GROUP_ID:smali-dexlib2:$DEXLIB2_VERSION → maven-libs ==="
+    # ⚠️ 只发这两个模块（dexpatcher 依赖 dexlib2，两个必须一起发，否则消费方解析不到）。
+    #    根 build.gradle 的 maven_release_projects 里还有 smali / baksmali / util ——
+    #    那三个我们用不到，不发（少两个制品 + 少两个上游文件的构建负担）。
+    ./gradlew --no-daemon :dexlib2:publish :dexpatcher:publish
     echo
     echo "=== 回读制品库确认可拉 ==="
-    BASE="https://maven.cnb.cool/zzgs219/maven-libs/-/packages/$(echo "$GROUP_ID" | tr '.' '/')/$ARTIFACT_ID"
-    curl -s -m 30 "$BASE/maven-metadata.xml" | grep -E '<version>|<latest>' || true
-    curl -s -m 30 -o /dev/null -w "  pom  HTTP %{http_code}\n" "$BASE/$VERSION/$ARTIFACT_ID-$VERSION.pom"
-    curl -s -m 30 -o /dev/null -w "  jar  HTTP %{http_code}\n" "$BASE/$VERSION/$ARTIFACT_ID-$VERSION.jar"
+    for a in "$ARTIFACT_ID:$VERSION" "smali-dexlib2:$DEXLIB2_VERSION"; do
+        art="${a%%:*}"; ver="${a##*:}"
+        BASE="https://maven.cnb.cool/zzgs219/maven-libs/-/packages/$(echo "$GROUP_ID" | tr '.' '/')/$art"
+        echo "--- $GROUP_ID:$art ---"
+        curl -s -m 30 "$BASE/maven-metadata.xml" | grep -E '<version>|<latest>' || true
+        curl -s -m 30 -o /dev/null -w "  pom  HTTP %{http_code}\n" "$BASE/$ver/$art-$ver.pom"
+        curl -s -m 30 -o /dev/null -w "  jar  HTTP %{http_code}\n" "$BASE/$ver/$art-$ver.jar"
+    done
     ;;
 
 *)

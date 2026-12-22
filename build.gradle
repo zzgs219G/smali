@@ -92,9 +92,9 @@ subprojects {
 
     if (project.name in maven_release_projects) {
         apply plugin: 'maven-publish'
-        apply plugin: 'signing'
+        // apply plugin: 'signing'   ← 本 fork 关掉（见下面 signing 那段注释）
 
-        group = 'com.android.tools.smali'
+        group = 'com.zzgs219'   // ← 本 fork 改动：上游是 com.android.tools.smali
         def artifact = project.name
         if (artifact != 'smali') {
             artifact = 'smali-' + artifact
@@ -153,12 +153,34 @@ subprojects {
                     }
                 }
             }
+            // ⚠️ 本 fork 新增：发布到 CNB 组织级制品库 maven-libs。
+            //    令牌约定同 DexPatcher 仓库：
+            //      CNB_TOKEN（云端由平台注入，带 registry-package:rw）
+            //      或 gradle.properties 的 cnbArtifactsGradlePassword（本地用，勿提交）
+            //    拿不到令牌时不注册仓库 —— `./gradlew publish` 会往所有已声明仓库推，
+            //    写死会让「哪个环境都能 publish」变成「哪个环境都 publish 失败」。
+            def cnbPass = System.getenv('CNB_TOKEN') ?:
+                (rootProject.hasProperty('cnbArtifactsGradlePassword')
+                    ? rootProject.property('cnbArtifactsGradlePassword') : null)
+            if (cnbPass) {
+                repositories {
+                    maven {
+                        name = 'cnbMavenLibs'
+                        url = 'https://maven.cnb.cool/zzgs219/maven-libs/-/packages/'
+                        credentials {
+                            username = 'cnb'
+                            password = cnbPass
+                        }
+                    }
+                }
+            }
         }
 
-        signing {
-            required { gradle.taskGraph.hasTask('publish') }
-            sign(publishing.publications["mavenJava"])
-        }
+        // signing {  ← 本 fork 关掉：上游要 GPG 私钥（Maven Central 的准入要求），
+        //              我们没有也不需要（制品库是 CNB 自己的）。
+        //     required { gradle.taskGraph.hasTask('publish') }
+        //     sign(publishing.publications["mavenJava"])
+        // }
 
         java {
             withJavadocJar()

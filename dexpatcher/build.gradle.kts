@@ -58,6 +58,9 @@ group = releaseProps.getProperty("GROUP_ID")
 dependencies {
     // api 而非 implementation：`DexOpcodes.forBytes(): Opcodes` 让 dexlib2 的类型
     // 出现在本模块的公开签名里。
+    // 用 project(':dexlib2') → 编的是**同仓源码**；发布后的 pom 会写成
+    // `com.zzgs219:smali-dexlib2:3.0.10`，消费方引 dexpatcher 一个坐标就自动
+    // 传递拉到我们 fork 的 dexlib2（不再是 Google Maven 那份）。
     api(project(":dexlib2"))
 
     testImplementation("junit:junit:4.13.2")
