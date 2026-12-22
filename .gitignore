@@ -13,3 +13,6 @@
 
 # DexPatcher 模块的构建产物
 /dexpatcher/build
+
+# 根工程构建产物（problems report 等）
+/build
