@@ -1,0 +1,16 @@
+import dexpatcher.DexClassBuilder;
+import java.nio.file.*; import java.util.*;
+
+public class MC2 {
+  public static void main(String[] a) throws Exception {
+    byte[] dex = java.nio.file.Files.readAllBytes(java.nio.file.Path.of(a[0]));
+    System.out.println("before: code_item map count = " + mc(dex));
+  }
+  static int mc(byte[] d){
+    int mapOff = u4(d,0x34); int n = u4(d,mapOff);
+    for (int i=0;i<n;i++){int o=mapOff+4+i*12; if (u2(d,o)==0x2001) return u4(d,o+4);}
+    return -1;
+  }
+  static int u4(byte[] d,int o){return (d[o]&0xFF)|((d[o+1]&0xFF)<<8)|((d[o+2]&0xFF)<<16)|((d[o+3]&0xFF)<<24);}
+  static int u2(byte[] d,int o){return (d[o]&0xFF)|((d[o+1]&0xFF)<<8);}
+}
