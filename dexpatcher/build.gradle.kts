@@ -105,6 +105,20 @@ publishing {
                         name.set("Apache-2.0")
                     }
                 }
+                // 2026-12-23 补：pom 原来只有 name/description/licenses，
+                // 没有 url / scm —— Maven 生态的常规项（IDE 与依赖审计工具会看）。
+                url.set("https://github.com/zzgs219G/smali")
+                scm {
+                    url.set("https://github.com/zzgs219G/smali")
+                    connection.set("scm:git:git://github.com/zzgs219G/smali.git")
+                    developerConnection.set("scm:git:https://github.com/zzgs219G/smali.git")
+                }
+                developers {
+                    developer {
+                        id.set("zzgs219G")
+                        name.set("zzgs219G")
+                    }
+                }
             }
         }
     }

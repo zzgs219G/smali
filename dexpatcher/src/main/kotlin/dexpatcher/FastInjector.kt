@@ -481,4 +481,90 @@ object FastInjector {
                 Result.NotApplicable("增量写入失败：${patched.reason}")
         }
     }
+
+    /**
+     * §1.5 C：把目的方法体换成「`const-string v0, <value>` + `return-object v0`」。
+     *
+     * 用途：jian_box 的 `PayloadBaker.bake()` —— 载荷 dex 里有个「烘焙配置」的方法
+     * （读 `assets/payload.json` 那种），要把它的方法体改写成一条 const-string + return。
+     * 现在那条路走 `DexPool.writeTo(MemoryDataStore)`（**全量重写**，慢）→
+     * 换成这里（`PoolInjector` 增量）。
+     *
+     * ⚠️ 三条要点（jian_box 踩过，**照抄**）：
+     * 1. 指令是 `CONST_STRING`（21c）+ `RETURN_OBJECT`（**11x，带一个寄存器**）——
+     *    把 RETURN_OBJECT 写成 10x 会被 dexlib2 的 Preconditions 拒
+     * 2. `registers_size = 1`（v0）
+     * 3. 写完**自检**：把 value 的字节在产物里找一遍（在**字节层**比，
+     *    不要 `String(dex, ISO_8859_1).contains` —— MUTF-8 中文永远匹配不上）
+     *
+     * @return [Result.Injected] 成功；`NotApplicable` 时 `reason` 说清原因
+     */
+    fun setBodyToString(
+        dexBytes: ByteArray,
+        classType: String,
+        methodName: String,
+        methodSignature: String,
+        value: String,
+    ): Result {
+        if (DexPatcher.codeHeader(dexBytes, classType, methodName, methodSignature) == null) {
+            return Result.NotApplicable(
+                "$methodName$methodSignature 不存在或无方法体（要改方法体得先有它）"
+            )
+        }
+        // const-string v0, <value>：unit0 = op(0x1a) | (AA=0 << 8)，unit1 = string_idx（占位 0）
+        // return-object v0：unit0 = op(0x11) | (AA=0 << 8)  （11x，一个字）
+        val insns = shortArrayOf(
+            (0x1a or (0 shl 8)).toShort(), 0,
+            (0x11 or (0 shl 8)).toShort(),
+        )
+        val patched = PoolInjector.addMethodRefs(
+            dexBytes,
+            emptyList(),                 // 不需要登记方法引用（这条指令不 invoke）
+            PoolInjector.InsnPatch(
+                classType = classType,
+                methodName = methodName,
+                methodSig = methodSignature,
+                newInsns = insns,
+                methodIdxWords = emptyList(),
+                newInsnsStringIdxWords = listOf(1),
+                newInsnsStringIdxRefs = listOf(0),
+                replaceBody = true,       // 不拷原指令
+            ),
+            strings = listOf(value),
+        )
+        return when (patched) {
+            is PoolInjector.Result.Ok -> {
+                // 自检：把 value 的字节在产物里找一遍（字节层比，不要 ISO_8859_1 字符串比）
+                val needle = value.toByteArray(Charsets.UTF_8)
+                if (needle.isNotEmpty() && !containsBytes(patched.dex, needle)) {
+                    Result.NotApplicable(
+                        "setBodyToString 自检失败：value 的 UTF-8 字节在产物里找不到" +
+                            "（可能是 MUTF-8 编码差异：const-string 写的是 MUTF-8）"
+                    )
+                } else {
+                    Result.Injected(
+                        dex = patched.dex,
+                        injectedCount = 1,
+                        warnings = emptyList(),
+                        note = "替换方法体为 const-string + return-object：${dexBytes.size} → ${patched.dex.size} 字节 ｜ ${patched.note}",
+                    )
+                }
+            }
+            is PoolInjector.Result.Failed ->
+                Result.NotApplicable("增量写入失败：${patched.reason}")
+        }
+    }
+
+    /** 在字节数组里找子数组（字节层比较，不经过字符串解码）。 */
+    private fun containsBytes(hay: ByteArray, needle: ByteArray): Boolean {
+        if (needle.isEmpty()) return true
+        if (needle.size > hay.size) return false
+        outer@ for (i in 0..hay.size - needle.size) {
+            for (j in needle.indices) {
+                if (hay[i + j] != needle[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
 }

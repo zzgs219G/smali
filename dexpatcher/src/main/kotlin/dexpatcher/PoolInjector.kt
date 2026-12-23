@@ -301,7 +301,11 @@ internal object PoolInjector {
          */
         stripDebugInfo: Boolean = false,
     ): Result {
-        if (refs.isEmpty() && !stripDebugInfo) {
+        // ⚠️ 2026-12-23 放宽：**有 insnPatch 或 strings 时也允许 refs 为空** ——
+        //    `FastInjector.setBodyToString` 就是这种情况（把方法体换成
+        //    `const-string v0, <val>` + `return-object v0`：它不 invoke 任何方法，
+        //    只登记一个字符串）。原先这里一律 `Failed("没有要登记的方法引用")`。
+        if (refs.isEmpty() && !stripDebugInfo && insnPatch == null && strings.isEmpty()) {
             return Result.Failed("没有要登记的方法引用")
         }
         if (insnPatch != null) {
