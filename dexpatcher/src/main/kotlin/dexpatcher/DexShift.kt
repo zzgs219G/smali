@@ -81,14 +81,21 @@ internal object DexShift {
         //      修法：把 delta 向上凑到 4 的倍数（多出来的字节是**段间零填充**，
         //      ART 的 `CheckPadding` 只要求「全是 0」，**不要求填充量最小**）。
         if (delta % 4 != 0) {
-            delta = DexWalk.alignUp(delta, 4)
+            // ⚠️ 注意**负数**要对「0」方向取整（不是 alignUp 那种「向上」）：
+            //      delta = -6 → -4（少缩 2 字节，多出来的 2 字节是段间零填充）
+            //      alignUp(-6, 4) 会算出 +2（反向放大）→ 后面全错
+            delta = if (delta > 0) {
+                DexWalk.alignUp(delta, 4)
+            } else {
+                -((-delta) / 4 * 4)
+            }
             newAlignedEnd = oldAlignedEnd + delta
         }
-        if (delta < 0) {
-            // 变短：把后面的往前挪也行，但本工程只在「变长」时走 L2
-            // （变短/等长有更便宜的 L0/L1 —— 用 nop 补平，不动任何偏移）
-            return Outcome.Failed("新 item 比旧的短（Δ=$delta）：这该走 L0/L1，不是 L2")
-        }
+        // ⚠️ 0.2.7：**变短（delta < 0）也支持了**（原先直接 Failed）。
+        //    之前靠 L1 的「nop 补平」绕过去（insns 里多几个 nop）—— 但那条路要求
+        //    新的指令**不超过**旧的 insns_size，且只对 replaceInsns 成立。
+        //    `replaceBody`（把方法体整段换成短的）必然变短 → 只能 L3。
+        //    现在一样走 L2：Δ 为负就是把后面往前挪（同一套偏移补丁，只是 +Δ 是减）。
         val out = if (delta == 0) dex.copyOf() else ByteArray(dex.size + delta)
 
         // ⚠️ 偏移字段要在**搬运之前**按旧坐标枚举出来。

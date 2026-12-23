@@ -225,13 +225,14 @@ object FastInjector {
         // 判据（全部满足才走 L2）：
         //   ① 每条 call 的目标方法**已经在池里**（[DexPoolLookup.methodIdx] 查得到）
         //      —— L2 不动池，指令里的 method_idx 必须现成可用
-        //   ② 目标方法 tries_size == 0（L2 不平移 try 的指令序号）
-        //   ③ 平移量不会让 class_data 的 code_off 变长
+        //   ② 平移量不会让 class_data 的 code_off 变长
+        //   ③ （0.2.5 起）带 try 也支持；（0.2.7 起）**replaceBody 也支持**
+        //      （DexShift 现在能处理 Δ<0 —— 变短）
         //
         // ⚠️ **失败不静默降级**：L2 没采用时，原因记进 [l2Reason] 并拼进 L3 的 note
         //    —— 用户看到「为什么这次慢」时能知道。
         var l2Reason: String? = null
-        if (!spec.replaceBody) {
+        run {
             val resolved = ArrayList<Int>(spec.calls.size)
             var poolMiss: String? = null
             for (c in spec.calls) {
@@ -263,12 +264,29 @@ object FastInjector {
                 if (encFail != null) {
                     l2Reason = encFail
                 } else {
+                    // ⚠️ replaceBody：L2 的 `prependInsns(replaceBody=true)` 自己会
+                    //    按新的方法体重建 code_item（丢原指令、丢 tries/debug_info、
+                    //    重算 registers_size）。这里要**把兜底 return 也放进 insns** ——
+                    //    L2 侧不自动补（与 L3 路径的 `encoded` 语义一致）。
+                    val l2Insns: ShortArray = if (spec.replaceBody) {
+                        val ret = spec.methodSignature.substringAfterLast(')')
+                        val retInsn: Short = when (ret) {
+                            "V" -> 0x000e
+                            "Z", "B", "S", "C", "I" -> 0x000f
+                            "J", "D" -> 0x0010
+                            else -> 0x0011
+                        }
+                        (realEncoded + retInsn).toShortArray()
+                    } else {
+                        realEncoded.toShortArray()
+                    }
                     when (val l2 = DexEdit.prependInsns(
                         dexBytes = dexBytes,
                         classType = spec.ownerType,
                         methodName = spec.methodName,
                         methodSignature = spec.methodSignature,
-                        newInsns = realEncoded.toShortArray(),
+                        newInsns = l2Insns,
+                        replaceBody = spec.replaceBody,
                     )) {
                         is DexEdit.Result.Ok -> return Result.Injected(
                             dex = l2.dex,
@@ -280,8 +298,6 @@ object FastInjector {
                     }
                 }
             }
-        } else {
-            l2Reason = "replaceBody 不走 L2（L2 只做前置插入）"
         }
 
         // ── 第三步：把 invoke 插进目标方法（L3：池注入 + 全段重排）──

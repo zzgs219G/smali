@@ -156,14 +156,20 @@ class DexApplyTest {
             dex,
             listOf(DexEdit.Edit.ReplaceMethodBody(t("Lt/Host;", "run", "()V"), insns)),
         )
-        // replaceBody 后 code_item 变短 → DexShift 现在只做「变长」→ 这条应失败
-        // （如果将来 DexShift 支持变短，这条断言要跟着改）
-        if (r is DexEdit.Applied.Ok) {
-            val co = SynthDex.codeOff(r.dex, "Lt/Host;", "run")
-            assertEquals("replaceBody 应丢 tries", 0, DexBuffer(r.dex).u16(co + DexFormat.CI_TRIES_SIZE))
-            assertEquals(emptyList<String>(), DexVerify.check(r.dex).problems)
-        } else {
-            assertTrue("失败的原因应说清楚：${(r as DexEdit.Applied.Failed).reason}", r.reason.isNotEmpty())
-        }
+        // ⚠️ 0.2.7 起 replaceBody **能走 L2 了**（DexShift 支持变短 Δ<0）。
+        //    在此之前：replaceBody 必然变短 → DexShift 拒绝 → NotApplicable。
+        assertTrue("replaceBody 现在应走 L2 成功：$r", r is DexEdit.Applied.Ok)
+        val ok = r as DexEdit.Applied.Ok
+        assertEquals(DexEdit.Level.L2, ok.level)
+        val co = SynthDex.codeOff(ok.dex, "Lt/Host;", "run")
+        assertEquals("replaceBody 应丢 tries", 0, DexBuffer(ok.dex).u16(co + DexFormat.CI_TRIES_SIZE))
+        assertEquals("产物结构自检应通过", emptyList<String>(), DexVerify.check(ok.dex).problems)
+        // 新方法体就是给的那 2 条指令
+        assertEquals(
+            listOf("invoke-static", "return-void"),
+            SynthDex.insns(ok.dex, "Lt/Host;", "run").map { it.opcode.name },
+        )
+        // 变短了（文件小了）
+        assertTrue("replaceBody 变短 → 文件应变小：${dex.size} → ${ok.dex.size}", ok.dex.size < dex.size)
     }
 }

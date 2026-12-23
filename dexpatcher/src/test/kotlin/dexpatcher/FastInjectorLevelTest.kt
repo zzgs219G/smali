@@ -65,7 +65,7 @@ class FastInjectorLevelTest {
     }
 
     @Test
-    fun `replaceBody 不走 L2（L2 只做前置插入）`() {
+    fun `replaceBody 现在也走 L2（0_2_7 起 DexShift 支持变短）`() {
         val dex = SynthDex.host()
         val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
@@ -75,8 +75,17 @@ class FastInjectorLevelTest {
         val r = FastInjector.tryInject(dex, spec)
         assertTrue("应注入成功：$r", r is FastInjector.Result.Injected)
         val ok = r as FastInjector.Result.Injected
-        assertTrue("note 应说明 L2 未采用：${ok.note}", ok.note.contains("L2 未采用"))
-        assertTrue("原因应提到 replaceBody：${ok.note}", ok.note.contains("replaceBody"))
+        assertTrue("replaceBody 也应走 L2：${ok.note.take(120)}", ok.note.startsWith("L2 段内 memmove"))
+        assertEquals("产物结构自检应通过", emptyList<String>(), DexVerify.check(ok.dex).problems)
+        // 方法体被清空成「注入的 invoke + 兜底 return」
+        assertEquals(
+            listOf("invoke-static", "return-void"),
+            SynthDex.insns(ok.dex, "Lt/Host;", "run").map { it.opcode.name },
+        )
+        // replaceBody 语义：丢 tries 与 debug_info
+        val co = SynthDex.codeOff(ok.dex, "Lt/Host;", "run")
+        assertEquals("replaceBody 应丢 tries", 0, DexBuffer(ok.dex).u16(co + DexFormat.CI_TRIES_SIZE))
+        assertEquals("replaceBody 应丢 debug_info", 0, DexBuffer(ok.dex).u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg"))
     }
 
     @Test

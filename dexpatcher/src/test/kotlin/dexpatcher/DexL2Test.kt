@@ -260,6 +260,45 @@ class DexL2Test {
             .filterIsInstance<com.android.tools.smali.dexlib2.iface.debug.LineNumber>()
             .map { it.codeAddress to it.lineNumber }
 
+    @Test
+    fun `L2 变短（负 delta）：replaceBody 把长方法体换成短的`() {
+        // 0.2.7 起 DexShift 支持负 delta（原先直接 Failed → replaceBody 只能 L3）。
+        // 夹具：hostTryWithReturn 的 run() 有 6 字指令 + 1 个 try；
+        //       replaceBody 后只剩 1 条 invoke（3 字）+ 1 条 return = 4 字 → 变短。
+        val dex = SynthDex.hostTryWithReturn()
+        val beforeCo = SynthDex.codeOff(dex, "Lt/Host;", "run")
+        val sizeBefore = dex.size
+        val mi = DexPoolLookup.methodIdx(dex, "Lt/Host;", "helper", emptyList(), "V")!!
+        val insns = shortArrayOf(0x71, mi.toShort(), 0, 0x0e)
+        val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", insns, replaceBody = true)
+        assertTrue("变短应成功（0.2.7 起支持 Δ<0）：$r", r is DexEdit.Result.Ok)
+        val ok = r as DexEdit.Result.Ok
+        assertEquals("L2", ok.level)
+
+        // ① 结构自检（12 条 + #12 引用完整性）
+        assertEquals("变短后结构自检也要通过", emptyList<String>(), DexVerify.check(ok.dex).problems)
+        // ② 文件变小
+        assertTrue("变短 → 文件应变小：$sizeBefore → ${ok.dex.size}", ok.dex.size < sizeBefore)
+        // ③ 指令是 replaceBody 给的那 2 条
+        assertEquals(
+            listOf("invoke-static", "return-void"),
+            SynthDex.insns(ok.dex, "Lt/Host;", "run").map { it.opcode.name },
+        )
+        // ④ tries / debug_info 都丢了（replaceBody 语义）
+        val co = SynthDex.codeOff(ok.dex, "Lt/Host;", "run")
+        assertEquals("replaceBody 应丢 tries", 0, DexBuffer(ok.dex).u16(co + DexFormat.CI_TRIES_SIZE))
+        // ⑤ 另一个方法（helper）不受影响
+        assertEquals(
+            listOf("return-void"),
+            SynthDex.insns(ok.dex, "Lt/Host;", "helper").map { it.opcode.name },
+        )
+        assertTrue("helper 的 code_off 应在 run 之前（没被挪）", SyntDexHelperOff(ok.dex) <= co)
+        // ⑥ 旧 code_off 不再有效（run 的位置变了或者长度变了）
+        assertTrue("run 的 code_item 长度应变了", beforeCo != co || ok.dex.size != sizeBefore)
+    }
+
+    private fun SyntDexHelperOff(dex: ByteArray): Int = SynthDex.codeOff(dex, "Lt/Host;", "helper")
+
     /** 反查某个 code_off 属于哪个方法（类、方法名、签名）。 */
     private fun findMethodByCodeOff(dex: ByteArray, codeOff: Int): Triple<String, String, String>? {
         val parsed = SynthDex.parse(dex)
@@ -276,5 +315,52 @@ class DexL2Test {
             }
         }
         return null
+    }
+}
+
+/**
+ * `DexShift.replaceItem` 的**负 delta 对齐**（0.2.7）。
+ *
+ * 单独测：`replaceBody` 的 delta 在合成 dex 上恰好是 4 的倍数，
+ * 测不到「负 delta 不是 4 的倍数」这条路径。
+ */
+class DexShiftAlignTest {
+
+    @Test
+    fun `负 delta 不是 4 的倍数时要向上凑到 4 的倍数`() {
+        val dex = SynthDex.host(registers = 4, debug = true)
+        val co = SynthDex.codeOff(dex, "Lt/Host;", "run")
+        val oldLen = DexWalk.itemLength(dex, DexFormat.TYPE_CODE_ITEM, co)
+        // 造一个**比原来短 6 字节**的新 code_item（18 字节）：
+        //   头 16 字节 + insns_size=1（u32 @+12）+ 1 个字
+        val fake = ByteArray(18)
+        fake[0] = 4                                  // registers_size
+        fake[12] = 1                                 // insns_size = 1（小端低字节）
+        fake[16] = 0x0e                              // return-void
+        val r = DexShift.replaceItem(dex, co, oldLen, fake, align = 4)
+        assertTrue("负 delta 应成功：$r", r is DexShift.Outcome.Ok)
+        val ok = r as DexShift.Outcome.Ok
+        // Δ = alignUp(co+18, follow) − alignUp(co+oldLen, follow)
+        //   实测这条 dex 上 oldLen=24（co+24 已对齐）→ 新长度 18 → alignUp→20 → Δ=−4
+        assertEquals("Δ 必须是 4 的倍数（−4 而不是 −6）", 0, ok.delta % 4)
+        assertTrue("应该是变短（Δ<0）：${ok.delta}", ok.delta < 0)
+        assertEquals("文件应缩小 |Δ| 字节", dex.size + ok.delta, ok.dex.size)
+    }
+
+    @Test
+    fun `变短后的产物 4 对齐的段不能错位（map_list 还在 4 的倍数上）`() {
+        val dex = SynthDex.host(registers = 4, debug = true)
+        val co = SynthDex.codeOff(dex, "Lt/Host;", "run")
+        val oldLen = DexWalk.itemLength(dex, DexFormat.TYPE_CODE_ITEM, co)
+        val fake = ByteArray(18)
+        fake[0] = 4
+        fake[12] = 1
+        fake[16] = 0x0e
+        val ok = DexShift.replaceItem(dex, co, oldLen, fake, align = 4) as DexShift.Outcome.Ok
+        val mapOff = DexBuffer(ok.dex).u32AsInt(DexFormat.H_MAP_OFF, "map_off")
+        assertEquals("map_list 起点必须仍 4 字节对齐", 0, mapOff % 4)
+        // 除了「**新 code_item 的内容是我手造的假指令**」外不该有别的结构问题
+        val bad = DexVerify.check(ok.dex).problems.filter { !it.startsWith("检查#6") }
+        assertEquals("除 #6（我塞的假指令）外不该有别的结构问题：$bad", emptyList<String>(), bad)
     }
 }
