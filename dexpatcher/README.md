@@ -58,7 +58,7 @@ Gradle 会经 **pom 的传递依赖** 自动拉来 `com.zzgs219.smali:dexlib2:3.
 
 | 消费方 | 怎么用本库 | 在哪 |
 |---|---|---|
-| **jian_box**（Android App） | Gradle `api(libs.dexpatcher)` —— ⚠️ 现在写的是 **0.2.10**（0.2.11 已发，待升） | `~/克隆仓库x/jian_box/gradle/libs.versions.toml` |
+| **jian_box**（Android App） | Gradle `api(libs.dexpatcher)`，坐标 `com.zzgs219.smali:dexpatcher:0.2.11` | `~/克隆仓库x/jian_box/gradle/libs.versions.toml` |
 | **artifact-pipeline**（APK 加固流水线） | `tools/dexpatcher.jar` 直接放 jar + Python + Java 桥（`ProtectBridge.java`） | `~/克隆仓库x/artifact-pipeline/tools/` |
 | **Dex2C** | 同上（`tools/dexpatcher.jar` + `d2cbridge/Main.java`） | `~/克隆仓库x/Dex2C/tools/` |
 

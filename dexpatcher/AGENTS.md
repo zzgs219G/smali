@@ -23,9 +23,9 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
   → 上游更新：`git fetch upstream && git merge upstream/main`（冲突只在那几处）。
 - 制品：`com.zzgs219.smali:dexpatcher:0.2.11`（当前）+ 传递依赖
   `com.zzgs219.smali:dexlib2:3.0.10`。**版本号单一数据源 = `dexpatcher/version.env`**。
-- 三个消费方（jian_box / artifact-pipeline / Dex2C）**都已升到 0.2.10**
-  → ⚠️ 0.2.11 刚发（2026-12-30 全量审查的 11 条 bug 修复）—— **消费方还停在 0.2.10，要升**
+- 三个消费方（jian_box / artifact-pipeline / Dex2C）**都已升到 0.2.11**（2026-12-30）
   → 改公开 API 要同步它们（见 [README.md](README.md)「谁在用它」）。
+  ⚠️ 它们**用 0.2.10 做的产物要重新生成**（P0-8 有 1619/9574 条负 10t 静默指错目标）。
 
 ---
 
@@ -318,8 +318,9 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 （每条都做过反向验证；清单与复现证据留在 [docs/待办.md](docs/待办.md) §1–§4）
 → **下一批**在 [docs/待办.md](docs/待办.md) §5（现在是空的）。
 
-⚠️ **还没做的两件事**：① 三个消费方升到 **0.2.11**（现在还在 0.2.10）
-② 用 0.2.10 做的产物**重新生成**（尤其走过 `insertBeforeReturn` 的）。
+✅ 三个消费方**已升 0.2.11**（2026-12-30：jian_box `dc6c9dda` / artifact-pipeline `264c389`
+/ Dex2C `c376564`）。
+⚠️ **还欠一件**：**用 0.2.10 做的产物要重新生成**（尤其走过 `insertBeforeReturn` 的）。
 
 另外还有**两条「要人去网页点」的**（见文末）。已做的一切在 `docs/历史变更.md`。
 
@@ -333,7 +334,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | try/catch 支持 | ✅ 0.1.5 |
 | artifact-pipeline 接字节层 | ✅ `4cf43f2` 起：STEP5 走字节层 |
 | 并入 smali fork（0.2.0） | ✅ 坐标 `com.zzgs219.smali:dexpatcher` + `:dexlib2:3.0.10` |
-| 三个消费方切换 | ✅（到 0.2.10；**0.2.11 还没升** —— 见 §6 的 ⚠️） |
+| 三个消费方切换 | ✅（现在都在 **0.2.11**） |
 | **L0/L1/L2 分级增量（§3.3）** | ✅ **0.2.4 → 0.2.7**（L2 段内 memmove；带 try、负 Δ 都支持） |
 | **结构自检（`DexVerify` 12 条）** | ✅ **0.2.4**（L2）→ **0.2.8**（L3）→ **0.2.10**（L0/L1 + `MarkNative`） |
 | **payload 伪指令（`31t`）** | ✅ **0.2.6** |
@@ -341,7 +342,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | **全量代码审查的 11 条 bug（8 P0 + 3 P1）** | ✅ **0.2.11**（35c 的 A 字段 / width 表漏 139 opcode / 10t 符号扩展 / ensureProto / flat / 12b 多点 Δ / interfaces / ins_size；`DexVerify` #5 永真 + #4 无 proto）—— 清单见 `docs/待办.md` |
 | GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
 
-**上面两条「要人去网页点」的**（另：3 个消费方升 0.2.11 / 重新生成 0.2.10 的产物 —— 见 §6 开头）：
+**上面两条「要人去网页点」的**（另：重新生成 0.2.10 做的产物 —— 见 §6 开头）：
 
 1. 老 **DexPatcher 独立仓库**（GitHub `zzgs219G/DexPatcher` + CNB `cnb.cool/zzgs219/DexPatcher`）
    要不要 **archived**。2026-12-30 核实：两个都还在、都不是 archived。**建议归档**
