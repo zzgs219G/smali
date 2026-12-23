@@ -284,7 +284,21 @@ internal object PoolInjector {
         val replaceBody: Boolean = false,
     )
 
-    /** 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。 */
+    /**
+     * 一次注入里需要登记的**全部**方法引用（`methodIdxWords[i]` 对应 `refs[i]`）。
+     *
+     * ⚠️⚠️ **`@JvmOverloads` 不能删**（0.2.8 加）：
+     * 0.2.8 给这个函数加了第 7 个参数 `verifyResult` —— Java 侧（artifact-pipeline 的
+     * `ProtectBridge.java`）原来写全 6 个位置参数的调用就**编不过**了：
+     * ```
+     *   ProtectBridge.java:163: error: method addMethodRefs ... cannot be applied to given types
+     *     required: byte[],List,InsnPatch,Function1,List,boolean,boolean
+     *     found:    byte[],List,<null>,<null>,List,boolean
+     * ```
+     * 这正是 0.2.1→0.2.3 在 `InsnPatch` 上踩过的同一个坑（那时是加 `replaceBody`）。
+     * 加 `@JvmOverloads` 之后 Java 侧 6 参版本回来了。
+     */
+    @JvmOverloads
     fun addMethodRefs(
         dexBytes: ByteArray,
         refs: List<MethodRefRequest>,
@@ -419,6 +433,9 @@ internal object PoolInjector {
      * [Result.methodIdxs] 与 `classes[*].methods[*]` 的**扁平顺序**一一对应
      * （先 A 类的所有方法，再 B 类……）。
      */
+    // ⚠️ `@JvmOverloads`：0.2.8 加了 `verifyResult` 参数（有默认值）——
+    //    Java 侧原来按 3 个位置参数写的调用会编不过（同 addMethodRefs 那条注释）。
+    @JvmOverloads
     fun addClasses(
         dexBytes: ByteArray,
         classes: List<NewClassRequest>,
@@ -457,6 +474,8 @@ internal object PoolInjector {
      *
      * `refs` 在前、`newClasses` 的方法在后 —— `methodIdxs` 按这个顺序返回。
      */
+    // ⚠️ `@JvmOverloads`：同上（0.2.8 加的 verifyResult）
+    @JvmOverloads
     fun addClassesWithRefs(
         dexBytes: ByteArray,
         refs: List<MethodRefRequest>,
@@ -501,6 +520,8 @@ internal object PoolInjector {
      *
      * `Result.methodIdxs` 与 `addMethods` 一一对应（按入参顺序）。
      */
+    // ⚠️ `@JvmOverloads`：同上（0.2.8 加的 verifyResult）
+    @JvmOverloads
     fun addMethods(
         dexBytes: ByteArray,
         addMethods: List<AddMethodRequest>,

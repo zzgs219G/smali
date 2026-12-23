@@ -39,6 +39,11 @@ object FastInjector {
      * @param calls 要插的 invoke（`SmaliCallParser.parseAll` 的产物）
      * @param replaceBody 清空原方法体只留注入（`InjectionMode.REPLACE_BODY`）
      */
+    // ⚠️ 这里**不能**加 `@JvmOverloads`（试过，没用也不该加）：
+    //    `@JvmOverloads` 只对**末尾连续**的默认参数生成重载，而 `calls`（第 4 位）
+    //    没有默认值 → 它夹在 `methodSignature`（有默认值）后面 → **一个重载都生成不了**。
+    //    三个消费方都是写全 5 个位置参数（`Spec(...)` 的 `replaceBody=false` 显式给）。
+    //    别为了「顺手」删掉默认值 —— Kotlin 侧（jian_box 等）在用。
     data class Spec(
         val ownerType: String,
         val methodName: String,
@@ -96,6 +101,9 @@ object FastInjector {
      * @param dexBytes 目标 dex 的原始字节
      * @param spec 与 [Spec]（原 DexCallInjector.Spec）
      */
+    // ⚠️ `@JvmOverloads`（0.2.9 加）：`onStage` 有默认值 → Java 侧可以只写
+    //    `tryInject(dex, spec)`（不必传 `null`）。同样是纯增益。
+    @JvmOverloads
     fun tryInject(
         dexBytes: ByteArray,
         spec: Spec,
