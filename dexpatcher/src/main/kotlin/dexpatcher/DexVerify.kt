@@ -18,26 +18,30 @@ import java.util.zip.Adler32
  *
  * 逐条判据都按 ART 的实现（不是凭印象），并注明「dexlib2 查不出来」的那几条。
  *
- * ## 它查什么（11 条）
+ * ## 它查什么（12 条）
  *
  * | # | 检查 | dexlib2 能查？ |
  * |---|---|---|
  * | 1 | `signature`(SHA-1) 与 `checksum`(Adler32) 与内容一致 | ❌ |
  * | 2 | `file_size` == 实际字节数 | ❌ |
  * | 3 | `header_size`/`endian_tag` 合法 | 部分 |
- * | 4 | 六张 id 表按规范排序（string/type/proto/field/method + class_def 的两条约束） | 部分 |
+ * | 4 | 六张 id 表按规范排序（string/type/proto/field/method） | 部分 |
  * | 5 | `map_list` 项的 `offset` **严格递增** + 段起点与 header 一致 | ❌ |
- * | 6 | 段内能**顺序走完** count 个 item，且走完后按下一段对齐正好落在下一段起点 | ❌ |
- * | 7 | 段间填充**全零**且小于对齐量（ART `CheckPadding`） | ❌ |
+ * | 6 | 段内能**顺序走完** count 个 item，且走完后**不超过**下一段起点（`CheckIntraSection`） | ❌ |
+ * | 7 | 段间填充**全零**（ART `CheckPadding`；**不要求**填充量最小） | ❌ |
  * | 8 | 各段起点满足对齐要求（1 字节 / 4 字节） | 部分 |
  * | 9 | `data_off`/`data_size` 覆盖所有 data 段 | ❌ |
  * | 10 | `map_list` 是文件最后一项 | ❌ |
- * | 11 | `class_def` 的父类/接口必须先于实现（`CheckClassDefOrdering`） | ❌ |
+ * | 11 | `class_def`：同 type 不重复 / `superclass != self` / 接口不含自己 / **父类与接口先于实现**（只在 dex ≥ 037 时查） | ❌ |
  * | 12 | **引用完整性**：每个绝对偏移字段都指向某个 item 的**起点** | ❌ |
  *
  * ⚠️ **不是全量校验器**：它**不**验证字节码语义（寄存器类型、`outs_size` 是否够、
  * 分支目标是否落在指令边界）。那些是 ART verifier 的活，只能在真机上确认
  * —— 见 `AGENTS.md` §2（**静态全绿 ≠ ART 接受**）。
+ *
+ * ⚠️ **两条按 ART 源码核对后推翻的直觉**（2026-12-24，详见 `报错历史.md` §F）：
+ * - #6 **不要求**「走完后正好落在下一段起点」—— `CheckPadding` 只查「全是 0」
+ * - #11 **不查** `class_idx` 升序 —— 真实样本（dex 038 / 6933 类）里有 480 处不升序却合法
  */
 object DexVerify {
 
@@ -47,7 +51,7 @@ object DexVerify {
             if (clean) "DexVerify.Ok" else "DexVerify.Failed(${problems.size} 条)：${problems.take(5)}"
     }
 
-    /** 一条问题。[check] 是判据编号（1..11），便于日志定位。 */
+    /** 一条问题。[check] 是判据编号（1..12），便于日志定位。 */
     private class Problem(val check: Int, val message: String)
 
     /** 对 [dex] 做全部 11 条结构检查。**不抛异常**（失败即 `clean = false`）。 */
