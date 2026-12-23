@@ -47,7 +47,7 @@ permissions:
 
 jobs:
   test:
-    name: :dexpatcher:test（102 条）
+    name: :dexpatcher:test（180 条）
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
