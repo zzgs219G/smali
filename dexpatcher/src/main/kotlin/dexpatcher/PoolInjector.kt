@@ -1345,7 +1345,10 @@ internal object PoolInjector {
                     // try_item 的 start_addr / insn_count、handler 的 addr 都是
                     // 指令序号 —— 插入后必须跟着挪，否则 catch 覆盖的区间会漂到
                     // 别的指令上（那是「dex 合法、**运行时行为全变**」的错）。
-                    val addrMap = IntArray(oldInsns.size + 1)
+                    // ⚠️ 初值必须是 **-1**（不是 0）—— `0` 是合法的「新位置 0」：
+                    //    分不清「非指令边界」与「挪到最前面」。BranchOffsetRemapper 靠
+                    //    `addrMap[oldTarget] < 0` 判「目标不在指令边界」→ 必须报错。
+                    val addrMap = IntArray(oldInsns.size + 1) { -1 }
                     var ii = 0
                     while (ii < oldInsns.size) {
                         val u0 = oldInsns[ii].toInt() and 0xFFFF
@@ -1358,6 +1361,17 @@ internal object PoolInjector {
                         if (w <= 0 || ii + w > oldInsns.size) {
                             return Result.Failed("指令流 @$ii (${fmt.name}) 宽度异常：$w")
                         }
+                        // ⚠️ 语义：`addrMap[ii]` 记的是「这条**旧指令**的新位置」。
+                        //    对 `return-void` 这类**会被前置插入**的指令，记的是
+                        //    **插入块的开头**（即新插的 invoke-static），不是原指令本身。
+                        //    这是**刻意的**：
+                        //      · 分支 `if-eqz v0, :ret` 指向旧 return-void → 新位置
+                        //        落在插入的 invoke 上 → 走这条分支也会经过注入
+                        //        （否则那个 return 路径就绕过了注入 ← 第③层就漏了）
+                        //      · try 的 handler 地址同理（catch 里 return 也要注入）
+                        //    （2026-12-23 试过改成「插完再记」，被
+                        //      InsertBeforeReturnTest「catch 处理器地址应 5 → 8」抓出来 ——
+                        //      改完变成 11，即跳过了注入。）
                         addrMap[ii] = built.size
                         if (op == ret) {
                             for (k in beforeRet.indices) {
@@ -1380,9 +1394,23 @@ internal object PoolInjector {
                         val p0 = insnPatch!!
                         return Result.Failed(
                             "${p0.classType}.${p0.methodName}" +
-                                "${p0.methodSig} 里没有 return-void（无可插点）"
+                                " 里没有 return-void（无可插点）"
                         )
                     }
+                    // ── §1.4：按 addrMap 重算**相对分支偏移**（2026-12-23）──
+                    // 多点插入时各点的平移量**不同** → 跨过插入点的 `if-*` / `goto`
+                    // 的 offset 就挂了（dex 结构合法、dexlib2 能读，**只有运行时行为全变**）。
+                    // 实测样本 dex：被分支跨过的 `const-string` 插入点 145224 个，
+                    // 会因此失效的方法 3202（≈10%）。
+                    // ⚠️ 必须在「built 还在（写完之前）」调；addrMap 的 -1 是哨兵
+                    //    （「这个位置不是指令边界」）。
+                    // ⚠️ built 是 ArrayList<Short>，remap 要的是可变的 ShortArray
+                    //    → 拷一份出来，改完再拷回去（一次 O(n)，可接受）。
+                    val builtArr = built.toShortArray()
+                    BranchOffsetRemapper.remap(builtArr, addrMap, ops)?.let {
+                        return Result.Failed("分支偏移重算失败：$it")
+                    }
+                    for (i in builtArr.indices) built[i] = builtArr[i]
                     // ⚠️ header 16 字节**已经在上面写过了**（在 beforeRet 分支之前）。
                     // 这里只 patch 两个字段 + 写 insns_size + 指令，绝不能重写整段
                     // header（那会让 insns_size/指令整体错位 16 字节 —— 实测报
@@ -1411,7 +1439,11 @@ internal object PoolInjector {
                         // 不挪的表现：catch 覆盖的区间漂到别的指令上 ——
                         // dex 合法、dexlib2 能读，**运行时行为全变**。
                         val r2 = TryBlockRemapper.remap(dexBytes, co, typeIndexMap) { old ->
-                            if (old in addrMap.indices) addrMap[old] else old
+                            // ⚠️ addrMap 的初值是 -1（2026-12-23 改：0 与「新位置 0」冲突）
+                            //    -1 = 「这个旧序号不是指令边界」→ 退回旧值（try 的
+                            //    start_addr/insn_count 正常都在边界上，正常不会走到）
+                            val m = if (old in addrMap.indices) addrMap[old] else old
+                            if (m < 0) old else m
                         }
                         if (r2 != null) {
                             codeItemBuf.bytes(r2.tries)

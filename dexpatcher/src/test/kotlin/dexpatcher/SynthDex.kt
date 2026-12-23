@@ -16,6 +16,13 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction35c
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction20t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction30t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
@@ -97,6 +104,135 @@ internal object SynthDex {
                     ImmutableInstruction10x(Opcode.RETURN_VOID),
                     ImmutableInstruction10x(Opcode.NOP),
                     ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * §1.4 夹具 A：`if-eqz p0, :skip` → 中间有 2 条 `const-string`（作为插入点）→
+     * `:skip` → `return-void`。
+     *
+     * 用途：测「按 addrMap 重算**相对分支偏移**」—— 插入点被分支跨过时，
+     * `if-eqz` 的 offset 必须跟着变（否则跳到别的地方 → dex 合法、运行时行为全变）。
+     *
+     * 布局（registers=4，`p0` = v3）：
+     * ```
+     * 0   if-eqz p0, +6        ← 21t：offset=6（指向 :skip 的地址）
+     * 2   const-string v0, "a" ← 2 字（插入点）
+     * 4   const-string v0, "b" ← 2 字（插入点）
+     * 6   :skip
+     * 6   return-void
+     * ```
+     */
+    fun hostBranchOverConstStrings(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction21t(Opcode.IF_EQZ, 3, 6),   // if-eqz p0(v3), :skip(+6)
+                    ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("a")),
+                    ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("b")),
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * §1.4 夹具 C：`goto/32`（30t）+ 一条 `if-*`（21t）—— 验证没漏 format。
+     *
+     * 布局：
+     * ```
+     * 0   goto/32 +5           ← 30t，3 字：offset 在字 1+2
+     * 3   nop
+     * 4   nop
+     * 5   :target
+     * 5   if-eqz p0, +2        ← 21t
+     * 7   return-void
+     * 8   return-void          ← 第 2 个 return（让 insertBeforeReturn 插 2 处 = 多点）
+     * ```
+     */
+    fun hostGoto32AndIf(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction30t(Opcode.GOTO_32, 5),   // 3 字 @0..2
+                    ImmutableInstruction10x(Opcode.NOP),         // @3
+                    ImmutableInstruction10x(Opcode.NOP),         // @4
+                    ImmutableInstruction21t(Opcode.IF_EQZ, 3, 2),// @5..6 → 指向 @7
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // @7
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // @8
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * §1.4 夹具 B（**跨插入点**）：`if-eqz` 的目标在**插入点之后** →
+     * 它的 offset **必须变**（这才是 BranchOffsetRemapper 真正起作用的地方）。
+     *
+     * 布局（原，registers=4）：
+     * ```
+     * @0  if-eqz p0, +5   ← 21t，目标 @5
+     * @2  return-void     ← 插入点 ①（插 3 字后 → 新 @5..7，return 在 @8）
+     * @3  nop
+     * @4  nop
+     * @5  return-void     ← 插入点 ②（addrMap[5]=8，插 3 字 → return 在 @11）
+     * ```
+     * `insertBeforeReturn` 之后：offset 必须从 5 → 8（= addrMap[5]）。
+     * 不重算 → 仍是 5 → 落到 nop 上（dex 合法、运行时行为全变）。
+     */
+    fun hostBranchCrossingInsertPoint(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction21t(Opcode.IF_EQZ, 3, 5), // @0..1 → @5
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // @2  ← 插入点①
+                    ImmutableInstruction10x(Opcode.NOP),          // @3
+                    ImmutableInstruction10x(Opcode.NOP),          // @4
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),  // @5  ← 插入点②
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * §1.4 夹具 D：一条分支的目标在**插入点之前**、一条在**之后**。
+     *
+     * 布局：
+     * ```
+     * 0   :before  target
+     * 0   nop
+     * 1   goto +4              ← 目标 @5（在插入点之后）→ offset 变大
+     * 2   const-string v0,"x"  ← 插入点（@2..3）
+     * 4   nop
+     * 5   :after
+     * 5   if-eqz p0, -5        ← 目标 @0（在插入点**之前**）→ offset 变小
+     * 7   return-void
+     * ```
+     */
+    fun hostBranchTargetsBothSides(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    ImmutableInstruction10x(Opcode.NOP),          // @0  :before
+                    ImmutableInstruction10t(Opcode.GOTO, 4),      // @1 → @5
+                    ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference("x")), // @2..3
+                    ImmutableInstruction10x(Opcode.NOP),          // @4
+                    ImmutableInstruction21t(Opcode.IF_EQZ, 3, -5),// @5..6 → @0
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),   // @7
                 ),
                 debug = null,
             ),
