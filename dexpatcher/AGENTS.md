@@ -25,7 +25,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
   `com.zzgs219.smali:dexlib2:3.0.10`。**版本号单一数据源 = `dexpatcher/version.env`**。
 - 三个消费方（jian_box / artifact-pipeline / Dex2C）**都已升到 0.2.11**（2026-12-30）
   → 改公开 API 要同步它们（见 [README.md](README.md)「谁在用它」）。
-  ⚠️ 它们**用 0.2.10 做的产物要重新生成**（P0-8 有 1619/9574 条负 10t 静默指错目标）。
+  ✅ **没有受影响产物**（2026-12-24 核实，见 §6）。
 
 ---
 
@@ -320,7 +320,13 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 
 ✅ 三个消费方**已升 0.2.11**（2026-12-30：jian_box `dc6c9dda` / artifact-pipeline `264c389`
 / Dex2C `c376564`）。
-⚠️ **还欠一件**：**用 0.2.10 做的产物要重新生成**（尤其走过 `insertBeforeReturn` 的）。
+✅ **没有「用 0.2.10 做的产物」**（2026-12-24 核实）：
+带 bug 的版本区间 = 0.2.0（12-23 05:15）~ 0.2.10（12-24 01:19）。核实结果：
+· artifact-pipeline 窗口内 3 次 CI → **0 个 artifact**（只跑门禁，不上传 APK）
+· jian_box 窗口内 CI **0 次**
+· Dex2C 窗口内 11 次 CI → 全是「换 jar + 跑测试」，没产 APK
+· 本地盘（`/storage/emulated/0` + `$HOME`）窗口内**没有任何新 apk/dex**
+→ **不用重新生成任何产物**。⚠️ 但如果在别处（CI/服务器）用那批版本出过包，那批要重跑。
 
 另外还有**两条「要人去网页点」的**（见文末）。已做的一切在 `docs/历史变更.md`。
 
@@ -342,7 +348,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | **全量代码审查的 11 条 bug（8 P0 + 3 P1）** | ✅ **0.2.11**（35c 的 A 字段 / width 表漏 139 opcode / 10t 符号扩展 / ensureProto / flat / 12b 多点 Δ / interfaces / ins_size；`DexVerify` #5 永真 + #4 无 proto）—— 清单见 `docs/待办.md` |
 | GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
 
-**上面两条「要人去网页点」的**（另：重新生成 0.2.10 做的产物 —— 见 §6 开头）：
+**上面两条「要人去网页点」的**：
 
 1. 老 **DexPatcher 独立仓库**（GitHub `zzgs219G/DexPatcher` + CNB `cnb.cool/zzgs219/DexPatcher`）
    要不要 **archived**。2026-12-30 核实：两个都还在、都不是 archived。**建议归档**
