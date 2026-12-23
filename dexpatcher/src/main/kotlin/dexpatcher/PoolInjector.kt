@@ -577,6 +577,10 @@ internal object PoolInjector {
         verifyResult: Boolean = true,
     ): Result {
         val src = DexBuffer(dexBytes)
+        // 该 dex 自己的 Opcodes（按版本头取）—— 宽度 / 寄存器 / outs 的判据全走它。
+        // ⚠️ 不能用 `Opcodes.getDefault()`：同一个字在不同 dex 版本是不同指令
+        //    （0xfc 在 035 是 iput-object-volatile(2 字)、在 039 是 invoke-custom(3 字)）。
+        val ops = DexOpcodes.forBytes(dexBytes)
         runCatching { validate(src) }.getOrElse {
             return Result.Failed(it.message ?: "dex 头部校验失败")
         }
@@ -593,7 +597,10 @@ internal object PoolInjector {
             // 实时上报当前阶段，让 UI 的进度条上方那行文字动起来。
             // 只靠返回时的 note，用户在那 1 秒里什么也看不到 ——
             // 注入 1.1 秒时，进度条会从 0.81s 冻到 2.12s。
-            onStage?.invoke(name)
+            // ⚠️ `onStage` 是**外部回调**（调用方的 UI）：它抛异常不该把整次注入
+            //    变成 `Failed("池注入失败")` —— 那会让人以为是我们代码的问题。
+            //    所以这里吞掉（进度回调失败不影响注入结果）。
+            runCatching { onStage?.invoke(name) }
         }
 
         return try {
@@ -799,7 +806,20 @@ internal object PoolInjector {
                 newProtoIdxBySig[sig] = at
                 return at
             }
-            val protoIdxByRef = effectiveRefs.map { ensureProto(it) }
+            // ⚠️⚠️ **不能写成 `effectiveRefs.map { ensureProto(it) }`**：`map` 会把
+            // 「算那一刻」的下标存下来，而后面 ref 再插新 proto 时**前面的下标已经变了**
+            // （插入点之前的项会 +1，见 790-801 的右移）。
+            // 实测：`addMethodRefs([Lz/A;->zzz(String)String, Lz/B;->aaa()I])`
+            // → 产物 `method_ids[1]` 读出来是 `Lz/A;->zzz()I`（拿到 ref2 的 proto）——
+            // dex 合法、dexlib2 能读，**只有运行时调到错签名**。
+            // 做法：先把所有 ref 的 proto 登记完（`ensureProto` 返回的值丢掉），
+            // 再按 `sig → 最终下标` 的**最终表**取一次。
+            effectiveRefs.forEach { ensureProto(it) }
+            val protoIdxByRef = effectiveRefs.map { r ->
+                val sig = "(" + r.paramTypes.joinToString("") + ")" + r.returnType
+                newProtoIdxBySig[sig]
+                    ?: error("proto 索引表里没有 $sig（内部错误）")
+            }
 
             lap("7-fields")
             // ── 7. 字段：重映射 + 新建类带来的新字段 ──
@@ -1059,6 +1079,12 @@ internal object PoolInjector {
             // 旧 code_off → 新 code_off（段内偏移）
             val movedCodeItems = HashMap<Int, Int>()
 
+            // ⚠️ `insertBeforeReturn`（多点插入）的「旧指令序号 → 新指令序号」表。
+            // 每次插入的平移量**不同**（各点插的块数不一样），所以没法用单一 delta 修正 ——
+            // 12b 回填指令里的池下标时必须查这张表，否则 patch 落到前一条指令上。
+            // 见 12b 那段注释（实测 `const-string bb` 被写成 `aa`）。
+            val insertBeforeReturnAddr = HashMap<Int, IntArray>()
+
             // ── 10b-3. 重写 debug_info（必须先于 code_item，因为要回填 debug_info_off）──
             // debug_info 里有局部变量名（string_idx）与类型（type_idx），池重排后错位。
             // 它只影响崩溃栈的行号与变量名，但会让严格解析器（jadx）整段失败，
@@ -1186,22 +1212,15 @@ internal object PoolInjector {
                     "${insnPatch.classType} 里没有带方法体的 " +
                         "${insnPatch.methodName}${insnPatch.methodSig}"
                 )
-                if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
-                    // 带 try 的方法要重算 try 项的指令偏移 —— 三条路径现在都支持：
-                    // · `insertBeforeReturn`：beforeRet 分支里构造 addrMap（多点，逐段）
-                    // · `newInsns` 头插：下面重建 tries 时按单一 delta `prefix.size` 平移
-                    // · `replaceBody`（2026-12-23 新增）：tries **直接丢掉**（写 0）——
-                    //   原指令都没了，try 的 addr 指着不存在的指令
-                    // 保留这个分支只是为了让「三条都没走」的情形（理论不存在）有兜底。
-                    if (insnPatch.insertBeforeReturn == null &&
-                        insnPatch.newInsns.isEmpty() && !insnPatch.replaceBody
-                    ) {
-                        return Result.Failed(
-                            "${insnPatch.methodName} 带 try/catch 块，当前注入路径不支持；" +
-                                "请改用全量重写"
-                        )
-                    }
-                }
+                // 带 try 的方法三条路径现在都支持（0.2.5 起）：
+                // · `insertBeforeReturn`：beforeRet 分支里构造 addrMap（多点，逐段）
+                // · `newInsns` 头插：下面重建 tries 时按单一 delta `prefix.size` 平移
+                // · `replaceBody`：tries **直接丢掉**（写 0）—— 原指令都没了
+                //
+                // ⚠️ 0.2.11 删掉了这里原先的那个 `Failed` 分支：它的条件是
+                //    `insertBeforeReturn == null && newInsns.isEmpty() && !replaceBody`
+                //    —— 那是「什么都没注入」（`addMethodRefs` 入口校验已拒），**死逻辑**，
+                //    而注释写「当前注入路径不支持」与事实相反，误导读者。
                 header.codeOff
             } else -1
 
@@ -1298,7 +1317,7 @@ internal object PoolInjector {
                 val oldRegs = src.u16(co + DexFormat.CI_REGISTERS_SIZE)
                 val regsSize = if (replaceBody0) {
                     val ins = src.u16(co + DexFormat.CI_INS_SIZE)
-                    maxOf(ins, highestRegisterUsed(insnPatch!!.newInsns) + 1)
+                    maxOf(ins, highestRegisterUsed(insnPatch!!.newInsns, ops) + 1)
                 } else oldRegs
                 codeItemBuf.u16(regsSize)
                 codeItemBuf.u16(src.u16(co + DexFormat.CI_INS_SIZE))
@@ -1309,7 +1328,7 @@ internal object PoolInjector {
                 // 偏大只多占几个寄存器槽，偏小才会被拒。
                 val oldOuts = src.u16(co + DexFormat.CI_OUTS_SIZE)
                 val outsSize = if (co == patchCodeOff) {
-                    maxOf(oldOuts, InstructionEncoder.requiredOuts(insnPatch!!.newInsns))
+                    maxOf(oldOuts, InstructionEncoder.requiredOuts(insnPatch!!.newInsns, ops))
                 } else {
                     oldOuts
                 }
@@ -1397,6 +1416,7 @@ internal object PoolInjector {
                     //    `addrMap[oldTarget] < 0` 判「目标不在指令边界」→ 必须报错。
                     val addrMap = IntArray(oldInsns.size + 1) { -1 }
                     var ii = 0
+                    var insertedBeforeRet = 0   // 实际插了几个 beforeRet 块（判「无可插点」用）
                     while (ii < oldInsns.size) {
                         val u0 = oldInsns[ii].toInt() and 0xFFFF
                         val op = u0 and 0xFF
@@ -1451,6 +1471,7 @@ internal object PoolInjector {
                         //      改完变成 11，即跳过了注入。）
                         addrMap[ii] = built.size
                         if (op == ret) {
+                            insertedBeforeRet++
                             for (k in beforeRet.indices) {
                                 var v = beforeRet[k].toInt() and 0xFFFF
                                 if (k == insnPatch!!.beforeReturnMethodIdxWord) {
@@ -1467,7 +1488,14 @@ internal object PoolInjector {
                         ii += w
                     }
                     addrMap[oldInsns.size] = built.size   // 「末尾之后」这个端点
-                    if (built.size == oldInsns.size) {
+                    // ⚠️ 记下来给 12b 用（多点插入的平移量各不相同，12b 靠它定位）。
+                    insertBeforeReturnAddr[co] = addrMap
+                    // ⚠️ 判据是「**实际插了几个** beforeRet」，不是 `built.size != oldInsns.size`
+                    //    —— 后者在 `prefix` 非空时**恒真**（prefix 已把 built 撑大），
+                    //    于是「方法里没有 return-void → 一条 invoke 都没插」会静默返回 Ok。
+                    //    实测：`noret`（只有 1 条 nop）+ prefix + insertBeforeReturn
+                    //    → 返回 Ok，但产物里一条 invoke 都没有（2026-12-30 审查查出）。
+                    if (insertedBeforeRet == 0) {
                         val p0 = insnPatch!!
                         return Result.Failed(
                             "${p0.classType}.${p0.methodName}" +
@@ -1502,8 +1530,8 @@ internal object PoolInjector {
                         // ⚠️ prefix 里也可能有 invoke（如头插 loadLibrary），它同样要 outs
                         maxOf(
                             oldOuts,
-                            InstructionEncoder.requiredOuts(beforeRet),
-                            InstructionEncoder.requiredOuts(prefix ?: shortArrayOf()),
+                            InstructionEncoder.requiredOuts(beforeRet, ops),
+                            InstructionEncoder.requiredOuts(prefix ?: shortArrayOf(), ops),
                         ),
                     )
                     codeItemBuf.u32(built.size.toLong())
@@ -1677,9 +1705,14 @@ internal object PoolInjector {
                 }
                 // registers_size / ins_size：参数个数 + this（非 static）
                 val isStatic = (m.accessFlags and 0x8) != 0
-                val insSize = m.paramTypes.size + if (isStatic) 0 else 1
-                val registers = maxOf(insSize, highestRegisterUsed(insns) + 1)
-                val outs = InstructionEncoder.requiredOuts(insns)
+                // ⚠️ `J` / `D` 各占 **2 个**寄存器（不是 1）—— 用 dexlib2 的
+                //    `MethodUtil.getParameterRegisterCount`（权威），别用 paramTypes.size。
+                //    原先写 `m.paramTypes.size + (if isStatic 0 else 1)` → `(I, J)` 算出 3（应 4）
+                //    → ins_size 偏小 + registers_size 跟着偏小 → ART verifier 拒。
+                val insSize = com.android.tools.smali.dexlib2.util.MethodUtil
+                    .getParameterRegisterCount(m.paramTypes, isStatic)
+                val registers = maxOf(insSize, highestRegisterUsed(insns, ops) + 1)
+                val outs = InstructionEncoder.requiredOuts(insns, ops)
                 // try/catch（0.1.9）：异常类型是描述符 → 换成**重排后**的 type_idx
                 val trySpecs = m.tries.orEmpty().map { t ->
                     CodeItemBuilder.TrySpec(
@@ -1787,8 +1820,14 @@ internal object PoolInjector {
             // ── 10b-3. 收集指令里所有需要重映射的池索引 ──
             // 用 dexlib2 的 instructionStart（文件绝对偏移）定位，不自己做「宽度表 + code_off」推算
             // —— 第一版那样做时所有 patch 静默跳过，产物指令全部错位。
-            val dfForInsns = com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
-                .fromInputStream(DexOpcodes.forBytes(dexBytes), dexBytes.inputStream())
+            //
+            // ⚠️ 用 `(Opcodes, byte[])` 构造器 —— **不要** `fromInputStream(Opcodes, dexBytes.inputStream())`：
+            //    后者内部 `InputStreamUtil.toByteArray` 会把整个 dex **再复制一份**
+            //    （7MB 样本多 7MB、30MB 大 dex 多 30MB）—— 与本文件反复强调的
+            //    「手机上一次多分配 30MB 就 OOM」相悖。实测 2026-12-30 审查查出。
+            val dfForInsns = com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile(
+                ops, dexBytes,
+            )
 
             // 下面两个 lambda 已废弃（collect 改为直接读指令字节里的索引），
             // 保留签名只是为了不改动 InstructionRefRemapper 的接口。
@@ -1807,11 +1846,6 @@ internal object PoolInjector {
             val insnPatches = InstructionRefRemapper.collect(
                 dfForInsns,
                 dexBytes,
-                stringIdx = { -1 },
-                typeIdx = { -1 },
-                fieldIdx = { _, _, _ -> -1 },
-                methodIdx = { _, _, _, _ -> -1 },
-                protoIdx = { _, _ -> -1 },
                 codeOffMap = movedCodeItems,
                 maps = evMaps,
             )
@@ -1941,11 +1975,38 @@ internal object PoolInjector {
                 newProtoParamsOff[np.idx] = pos.toLong()
             }
 
+            // 新类的接口列表：旧 dex 里没有对应的 type_list，必须新建一个
+            // （接口用的是**新** type_idx）。空接口时 interfaces_off 保持 0。
+            //
+            // ⚠️⚠️ 这段是 0.2.11 补的：此前 `NewClassRequest.interfaces` 只被塞进
+            // 字符串池（642）与 `typeWanted`（699），而 `ClassDefEntry.interfacesOff`
+            // 写死 `0L`（952）→ **调用方请求的接口被静默丢掉**。
+            // 实测：`addClasses(La/Runner;, interfaces=[Ljava/lang/Runnable;])`
+            // → `Ok`、`DexVerify clean=true`，读回 `interfaces = []`。
+            // 后果：类实现不了接口 → 运行时 `ClassCastException` / `AbstractMethodError`。
+            val newClassIfacesOff = HashMap<String, Long>()   // 类名 → type_list 段内偏移
+            newClasses.forEach { c ->
+                if (c.interfaces.isEmpty()) return@forEach
+                // 已被同名的旧类占位（跳过新建）→ 不该写 interfaces（那个类不是我们建的）
+                if (newClassEntries.none { it.first === c }) return@forEach
+                val tl = GrowableBuffer(4 + c.interfaces.size * 2)
+                tl.u32(c.interfaces.size.toLong())
+                c.interfaces.forEach { tl.u16(typeIdx(it)) }
+                typeListBuf.align(4)
+                val pos = typeListBuf.position
+                typeListBuf.bytes(tl.toByteArray())
+                typeListBuf.align(4)
+                typeListCount++
+                typeListItemOffsets += pos
+                newClassIfacesOff[c.className] = pos.toLong()
+            }
+
             // 有孤儿说明「写了却没人引用」——ART 会报 `Bad index for type_list.type`，
             // 但那时已经很难定位是谁多写的，所以这里提前拦。
             run {
                 val referenced = HashSet<Int>(newTypeListOffsets.values)
                 newProtoParamsOff.values.forEach { referenced += it.toInt() }
+                newClassIfacesOff.values.forEach { referenced += it.toInt() }
                 val orphans = typeListItemOffsets.filter { it !in referenced }
                 if (orphans.isNotEmpty()) {
                     return Result.Failed(
@@ -1956,12 +2017,14 @@ internal object PoolInjector {
             }
 
             run {
-                // 写入项数 = remapAll 的项数 + 新增 proto 的 type_list（有参数的才算）
-                val expected = newTypeListOffsets.size + newProtoParamsOff.size
+                // 写入项数 = remapAll 的项数 + 新增 proto 的 type_list + 新类的接口 type_list
+                val expected =
+                    newTypeListOffsets.size + newProtoParamsOff.size + newClassIfacesOff.size
                 if (typeListItemOffsets.size != expected) {
                     return Result.Failed(
                         "type_list 写入项数 ${typeListItemOffsets.size} 与预期 $expected 不一致" +
-                            "（映射表 ${newTypeListOffsets.size} + 新增 ${newProtoParamsOff.size}）"
+                            "（映射表 ${newTypeListOffsets.size} + 新增 proto ${newProtoParamsOff.size}" +
+                            " + 新类接口 ${newClassIfacesOff.size}）"
                     )
                 }
                 // ⚠️ 每个项必须有**唯一**起点。起点重复说明后写的内容覆盖了前面的，
@@ -2251,7 +2314,17 @@ internal object PoolInjector {
             run {
                 var flat = 0   // classMethodRefs 里的下标
                 for (c in newClasses) {
-                    if (newClassEntries.none { it.first === c }) continue   // 已存在同名类被跳过
+                    if (newClassEntries.none { it.first === c }) {
+                        // ⚠️⚠️ **跳过时必须把 flat 推过去**。`classMethodRefs`
+                        // （见 613 的 `newClasses.flatMap { … }`）是**全量展开**的，
+                        // 而 `newClassEntries` 里没有「已存在同名类」。
+                        // 不推 → 后面所有新类的方法 `method_idx` 整体错位。
+                        // 实测：`addClasses([Lt/Host;(已存在), La/New;(bbb, ccc)])`
+                        // → 产物 `La/New;` 的 methods 变成 `[bbb, aaa]`（`aaa` 是
+                        // Lt/Host; 那个方法）—— dex 合法、dexlib2 能读，方法归属全错。
+                        flat += c.methods.size
+                        continue
+                    }
                     val instFields = ArrayList<Pair<Int, Long>>()   // (field_idx, accessFlags)
                     val staticFields = ArrayList<Pair<Int, Long>>()
                     c.fields.forEach { f ->
@@ -2332,7 +2405,15 @@ internal object PoolInjector {
                 // 所以统一用 `值 + 1`，0 仍表示没有。回填时减 1。
                 val newIfaces = if (c.interfacesOff > 0) {
                     (newTypeListOffsets[c.interfacesOff.toInt()]?.let { it + 1 })?.toLong() ?: 0L
-                } else 0L
+                } else {
+                    // 新建类：interfacesOff 是 0 占位，真正的接口 type_list 在
+                    // newClassIfacesOff 里（按类名查）。⚠️ 0.2.11 补 —— 此前这段缺失
+                    // → 新类的接口被静默丢掉（见 1946 那段注释）。
+                    val clsName = mergedStrings[
+                        mergedTypeStringIdx[c.classIdx]
+                    ]
+                    newClassIfacesOff[clsName]?.let { it + 1 } ?: 0L
+                }
                 classDefsBuf.u32(newIfaces)
                 classDefsBuf.u32(if (c.sourceFileIdx < 0) DexFormat.NO_INDEX else c.sourceFileIdx.toLong())
                 // annotations_off 指向重写后的 directory
@@ -2600,6 +2681,11 @@ internal object PoolInjector {
             val codeItemRange = codeBase until (codeBase + codeItemBuf.size)
             // 目标方法前面插了几个 16 位字（用于修正它体内原指令的位置）
             val insnPrefixWords = if (patchCodeOff >= 0) (insnPatch?.newInsns?.size ?: 0) else 0
+            // ⚠️ `insertBeforeReturn`（多点插入）的 per-指令平移表（键 = 原 code_off）。
+            // 见下面 12b 的注释。
+            val beforeRetAddr = if (patchCodeOff >= 0) {
+                insertBeforeReturnAddr[patchCodeOff]
+            } else null
             val shiftedPatches = ArrayList<InstructionRefRemapper.Patch>(insnPatches.size)
 
             insnPatches.forEach { patch ->
@@ -2630,8 +2716,45 @@ internal object PoolInjector {
                 //      正好错开半个字，写到指令中间，把 op 改成了别的值
                 //      （实测 `invoke-super` 的 0x6f 变成 0x00，变成 nop）
                 // dex 里的偏移单位是**字节**，所以必须 ×2。
-                val insertBytes =
-                    if (patch.ownerCodeOff == patchCodeOff) insnPrefixWords * 2 else 0
+                //
+                // ⚠️⚠️ **多点插入（`insertBeforeReturn`）不能用 `prefix` 这一个 delta**：
+                //      各 return 前插的块数不同 → 每条旧指令的平移量都不同。
+                //      原先这里只看 `newInsns.size` → 12b 的 patch 位置整体偏 →
+                //      实测（`const-string aa; return; const-string bb; return` +
+                //      在每条 return 前插 invoke）：
+                //        `const-string aa ; invoke ; return ; const-string aa ; invoke ; return`
+                //      —— 第二个 `bb` 被写成 `aa`（patch 落到了前一条 const-string 上）。
+                //      修法：拿 `addrMap[ii]`（旧指令序号 → 新指令序号，字）算实际 delta。
+                //
+                //   `absOffset` 的构成（见 InstructionRefRemapper.collect）：
+                //        base = start + shift = newCodeOff + (start - oldCodeOff)
+                //             = newCodeOff + CI_INSNS(16) + 指令在 insns 区内的字节偏移
+                //        absOffset = base + 2（池下标那一个字）
+                //      ⚠️ 那个 **+16 是 code_item 的头部**，别漏（漏了会算出越界的 ii）。
+                //      于是旧指令序号 ii = (absOffset - newCodeOff - 16 - 2) / 2，
+                //      新位置 = absOffset + (addrMap[ii] - ii) * 2。
+                val insertBytes: Int = if (patch.ownerCodeOff == patchCodeOff && beforeRetAddr != null) {
+                    val newCo = movedCodeItems[patch.ownerCodeOff]
+                        ?: return Result.Failed(
+                            "code_item@${patch.ownerCodeOff} 没有新位置（movedCodeItems 缺项）"
+                        )
+                    val ii = (patch.absOffset - newCo - DexFormat.CI_INSNS - 2) / 2
+                    if (ii !in beforeRetAddr.indices) {
+                        return Result.Failed(
+                            "指令 patch 的旧指令序号 $ii 不在 addrMap（0..${beforeRetAddr.size - 1}）内" +
+                                "（absOffset=${patch.absOffset}, newCodeOff=$newCo）"
+                        )
+                    }
+                    val newIi = beforeRetAddr[ii]
+                    if (newIi < 0) {
+                        return Result.Failed(
+                            "指令 patch 的旧指令序号 $ii 不在指令边界（addrMap[$ii] = -1）"
+                        )
+                    }
+                    (newIi - ii) * 2
+                } else if (patch.ownerCodeOff == patchCodeOff) {
+                    insnPrefixWords * 2
+                } else 0
                 val shifted = codeBase + patch.absOffset + insertBytes
                 if (shifted !in codeItemRange) {
                     return Result.Failed(
@@ -2718,7 +2841,17 @@ internal object PoolInjector {
                 },
             )
         } catch (e: Exception) {
-            Result.Failed("池注入失败：${e.message ?: e.javaClass.simpleName}")
+            // ⚠️ 把「异常类 + 首个栈帧」也拼进去 —— 原先是 `e.message ?: simpleName`，
+            //    所有 `error("…")` 抛的 `IllegalStateException` 只剩一句 message
+            //    （定位信息全丢，与本文件几百行「失败原因要能定位」的注释相反）。
+            //
+            // ⚠️ `onStage` 是**外部回调**（UI）：它抛异常不该被当成「池注入失败」。
+            //    见 lap() 里的 `runCatching { onStage?.invoke(name) }`。
+            val frame = e.stackTrace.firstOrNull()?.let { " @ ${it.className}.${it.methodName}:${it.lineNumber}" }
+                ?: ""
+            Result.Failed(
+                "池注入失败：${e.javaClass.simpleName}: ${e.message}$frame"
+            )
         }
     }
 
@@ -2889,102 +3022,123 @@ internal object PoolInjector {
     /**
      * 一组指令里用到的最大寄存器号（-1 表示没用到寄存器）。
      *
-     * 只用于「新建方法」时算 `registers_size`。算法是保守扫描：
-     * 对每条指令，按它的 opcode 格式取寄存器字段；不认识的就跳过。
+     * 只用于「新建方法 / replaceBody」时算 `registers_size`。算法是保守扫描：
+     * 对每条指令，按它的 **dexlib2 `Format`** 取寄存器字段；不认识的就跳过。
      *
      * 【为什么需要它】`CodeItemBuilder.build(registers, …)` 要求 registers_size
      * 覆盖所有被引用的寄存器，否则 ART 校验器报 `registers_size too small`。
      * 新方法是我们自己写的指令，没有「原 registers_size」可抄。
      *
-     * **保守策略**：把 `op` 的三块寄存器字段都算上（宁可多算），
-     * 因为 registers_size 偏大只是多占几个槽，偏小才被拒。
+     * **保守策略**：宁可多算（registers_size 偏大只是多占几个槽，偏小才被拒）。
+     *
+     * ⚠️⚠️ **判据必须是 dexlib2 的 `Format`**（不是手写 opcode 表）。
+     * 手写表曾漏掉 139 个 opcode；**更严重的是 35c 的 A 字段读错**：
+     * 35c 的 unit0 是 `op | A<<12 | G<<8`，**A（寄存器个数）在 bit12..15**，
+     * G（第 5 个寄存器）在 bit8..11。曾写 `val cnt = (u0 ushr 8) and 0xF`（读到 G，
+     * 多数为 0）→ 循环一次不跑 → 返回 -1 → `registers_size = 0/1`，
+     * 而指令里明明用了 v10 —— 产物 dex 合法、dexlib2 能读、`DexVerify` clean，
+     * **只有 ART verifier 报 `v10 out of range`**（实测真实 dex 的
+     * `xiApplication.onCreate` regs=11 → 产物 regs=1 用 v10）。
+     *
+     * @param ops 该 dex 自己的 `Opcodes`（`DexOpcodes.forBytes(dex)`）
      */
-    internal fun highestRegisterUsed(insns: ShortArray): Int {
+    internal fun highestRegisterUsed(
+        insns: ShortArray,
+        ops: com.android.tools.smali.dexlib2.Opcodes,
+    ): Int {
         var max = -1
         var i = 0
         while (i < insns.size) {
             val u0 = insns[i].toInt() and 0xFFFF
-            val op = u0 and 0xFF
-            // 高 8 位里常含寄存器号：u0 >> 8 取低 4 位（A 字段或 AA 字段）
-            val hi = (u0 ushr 8) and 0xFF
-            // 从高 8 位里能直接读到的寄存器号：
-            //   35c: G(4bit)<<12 | A(4bit)<<8 —— 但 A 是「寄存器个数」不是寄存器号
-            //   3rc: AA<<8 也是「个数」
-            //   所以这里**不**从 u0 取寄存器；只在能确定格式时按格式取。
-            val w = InstructionEncoder.width(op)
-            when {
-                // 35c: 寄存器在 u2 的四个 nibble + u0 的 G(高 4 位)
-                op in 0x6E..0x72 || op in 0x24..0x25 -> {
-                    if (i + 2 < insns.size) {
-                        val u2 = insns[i + 2].toInt() and 0xFFFF
-                        val g = (u0 ushr 12) and 0xF
-                        val c = u2 and 0xF; val d = (u2 ushr 4) and 0xF
-                        val e = (u2 ushr 8) and 0xF; val f = (u2 ushr 12) and 0xF
-                        val cnt = hi and 0xF
+            val opcode = DexOpcodes.opcodeAt(ops, u0)
+            val fmt = opcode?.format
+            val w = InstructionEncoder.widthAt(insns, i, ops)
+            if (fmt != null) {
+                val u1 = if (w > 1) insns[i + 1].toInt() and 0xFFFF else 0
+                val u2 = if (w > 2) insns[i + 2].toInt() and 0xFFFF else 0
+                when (fmt) {
+                    // ── 35c 家族：A=u0[12..15] 是**个数**，G=u0[8..11]；C/D/E/F 在 u2 的 4 个 nibble ──
+                    com.android.tools.smali.dexlib2.Format.Format35c,
+                    com.android.tools.smali.dexlib2.Format.Format35mi,
+                    com.android.tools.smali.dexlib2.Format.Format35ms,
+                    -> {
+                        val cnt = (u0 ushr 12) and 0xF
+                        val g = (u0 ushr 8) and 0xF
+                        val c = u2 and 0xF
+                        val d = (u2 ushr 4) and 0xF
+                        val e = (u2 ushr 8) and 0xF
+                        val f = (u2 ushr 12) and 0xF
                         val regs = intArrayOf(c, d, e, f, g)
                         for (k in 0 until minOf(cnt, 5)) max = maxOf(max, regs[k])
                     }
-                }
-                // 3rc: 起始寄存器在 u2，个数在 AA
-                op in 0x74..0x78 -> {
-                    if (i + 2 < insns.size) {
-                        val cnt = hi
-                        val start = insns[i + 2].toInt() and 0xFFFF
-                        if (cnt > 0) max = maxOf(max, start + cnt - 1)
+                    // ── 45cc：同 35c 的寄存器布局（多一个字是 proto 索引）──
+                    com.android.tools.smali.dexlib2.Format.Format45cc -> {
+                        val cnt = (u0 ushr 12) and 0xF
+                        val g = (u0 ushr 8) and 0xF
+                        val c = u2 and 0xF
+                        val d = (u2 ushr 4) and 0xF
+                        val e = (u2 ushr 8) and 0xF
+                        val f = (u2 ushr 12) and 0xF
+                        val regs = intArrayOf(c, d, e, f, g)
+                        for (k in 0 until minOf(cnt, 5)) max = maxOf(max, regs[k])
                     }
-                }
-                // ⚠️ AA|op 形态（11x / 21t / 21s / 21c / 31i / 31t / **31c** / 51l）：
-                // 寄存器号就是 `hi`（8 位）。
-                //
-                // 【漏掉这条的代价很高】`const-string v0, "nc"` 是 31c（opcode 0x1a），
-                // 宽度 `w == 2` —— 原先**走不进**下面的 `w == 1` 分支 → max 恒 -1 →
-                // `registers_size = 0`，而指令里明明用了 v0。
-                // 产物 **dex 合法、dexlib2 能读**，只有 ART 校验器报
-                // `registers_size 0`（实测在真实 dex 上才发现，合成 dex 没暴露）。
-                //
-                // 判据用 dexlib2 的 `Format`（同 [RegisterRenumber] 的做法）：
-                // 手写 opcode 表容易漏，而 `Format` 是权威的。
-                w == 2 && op in AA_FORMAT_OPS ->
-                    max = maxOf(max, hi)
-                // 常见 1 寄存器形态（12x/11n 等）：粗略取 u0 的低 4 位 + 高 4 位
-                w == 1 -> {
-                    val a = (u0 ushr 8) and 0xF
-                    val b = (u0 ushr 12) and 0xF
-                    if (a != 0) max = maxOf(max, a)
-                    if (b != 0) max = maxOf(max, b)
+                    // ── 3rc 家族：AA=u0[8..15] 是**个数**，起始寄存器在 u2 ──
+                    com.android.tools.smali.dexlib2.Format.Format3rc,
+                    com.android.tools.smali.dexlib2.Format.Format3rmi,
+                    com.android.tools.smali.dexlib2.Format.Format3rms,
+                    com.android.tools.smali.dexlib2.Format.Format4rcc,
+                    -> {
+                        val cnt = (u0 ushr 8) and 0xFF
+                        if (cnt > 0) max = maxOf(max, u2 + cnt - 1)
+                    }
+                    // ── AA|op：寄存器号就是 u0[8..15]（11x / 21t / 21s / 21ih / 21lh /
+                    //    21c / 31i / 31t / **31c** / 51l）──
+                    com.android.tools.smali.dexlib2.Format.Format11x,
+                    com.android.tools.smali.dexlib2.Format.Format21t,
+                    com.android.tools.smali.dexlib2.Format.Format21s,
+                    com.android.tools.smali.dexlib2.Format.Format21ih,
+                    com.android.tools.smali.dexlib2.Format.Format21lh,
+                    com.android.tools.smali.dexlib2.Format.Format21c,
+                    com.android.tools.smali.dexlib2.Format.Format31i,
+                    com.android.tools.smali.dexlib2.Format.Format31t,
+                    com.android.tools.smali.dexlib2.Format.Format31c,
+                    com.android.tools.smali.dexlib2.Format.Format51l,
+                    -> max = maxOf(max, (u0 ushr 8) and 0xFF)
+                    // ── 12x / 22c / 22cs / 22s / 22t / 22b：A=u0[8..11]，B=u0[12..15] ──
+                    com.android.tools.smali.dexlib2.Format.Format12x,
+                    com.android.tools.smali.dexlib2.Format.Format22c,
+                    com.android.tools.smali.dexlib2.Format.Format22cs,
+                    com.android.tools.smali.dexlib2.Format.Format22s,
+                    com.android.tools.smali.dexlib2.Format.Format22t,
+                    com.android.tools.smali.dexlib2.Format.Format22b,
+                    -> {
+                        max = maxOf(max, (u0 ushr 8) and 0xF, (u0 ushr 12) and 0xF)
+                    }
+                    // ── 11n：A=u0[8..11]（u0 的低 4 位是字面量，**不是**寄存器）──
+                    com.android.tools.smali.dexlib2.Format.Format11n ->
+                        max = maxOf(max, (u0 ushr 8) and 0xF)
+                    // ── 23x：AA=u0[8..15]，BB=u1[0..7]，CC=u1[8..15] ──
+                    com.android.tools.smali.dexlib2.Format.Format23x -> {
+                        max = maxOf(
+                            max,
+                            (u0 ushr 8) and 0xFF,
+                            u1 and 0xFF,
+                            (u1 ushr 8) and 0xFF,
+                        )
+                    }
+                    // ── 22x：AA=u0[8..15]，BBBB=u1 ──
+                    com.android.tools.smali.dexlib2.Format.Format22x ->
+                        max = maxOf(max, (u0 ushr 8) and 0xFF, u1)
+                    // ── 32x：AAAA=u1，BBBB=u2 ──
+                    com.android.tools.smali.dexlib2.Format.Format32x ->
+                        max = maxOf(max, u1, u2)
+                    // ── 无寄存器 / payload：跳过 ──
+                    else -> Unit
                 }
             }
             i += w
         }
         return max
-    }
-
-    /**
-     * `w == 2` 且「寄存器号在 `u0` 的 8 位 AA 字段里」的 opcode。
-     *
-     * 用 dexlib2 的 `Opcodes.getOpcodeByValue(op).format` 判 —— 手写 opcode 表
-     * 容易漏（漏掉的后果见 [highestRegisterUsed] 里 31c 那段）。
-     *
-     * ⚠️ 只用**默认 Opcodes**（api 20）来判格式：这些形态（11x/21t/21s/21c/31i/
-     * 31t/31c/51l）自 dex 035 就存在、跨版本没变过，不需要按 dex 版本取。
-     */
-    private val AA_FORMAT_OPS by lazy {
-        val ops = com.android.tools.smali.dexlib2.Opcodes.getDefault()
-        val wanted = setOf(
-            com.android.tools.smali.dexlib2.Format.Format11x,
-            com.android.tools.smali.dexlib2.Format.Format21t,
-            com.android.tools.smali.dexlib2.Format.Format21s,
-            com.android.tools.smali.dexlib2.Format.Format21ih,
-            com.android.tools.smali.dexlib2.Format.Format21lh,
-            com.android.tools.smali.dexlib2.Format.Format21c,
-            com.android.tools.smali.dexlib2.Format.Format31i,
-            com.android.tools.smali.dexlib2.Format.Format31t,
-            com.android.tools.smali.dexlib2.Format.Format31c,
-            com.android.tools.smali.dexlib2.Format.Format51l,
-        )
-        (0..0xFF).filterTo(HashSet()) { v ->
-            ops.getOpcodeByValue(v)?.format in wanted
-        }
     }
 
     private fun buildShorty(returnType: String, params: List<String>): String =

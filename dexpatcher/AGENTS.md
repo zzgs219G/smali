@@ -21,9 +21,10 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
   根 `build.gradle` 的 group/artifact 改写与关掉 signing、`gradle.properties` 补的几行）
   → 上游更新：`git fetch upstream && git merge upstream/main`（冲突只在那几处）。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.10`（当前）+ 传递依赖
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.11`（当前）+ 传递依赖
   `com.zzgs219.smali:dexlib2:3.0.10`。**版本号单一数据源 = `dexpatcher/version.env`**。
 - 三个消费方（jian_box / artifact-pipeline / Dex2C）**都已升到 0.2.10**
+  → ⚠️ 0.2.11 刚发（2026-12-30 全量审查的 11 条 bug 修复）—— **消费方还停在 0.2.10，要升**
   → 改公开 API 要同步它们（见 [README.md](README.md)「谁在用它」）。
 
 ---
@@ -291,7 +292,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 |---|---|---|
 | `docs/项目结构.md` | **唯一的项目树**（仓库级 + 模块级 + 文件职责）+ 数据流图 + 术语表 | 想知道「某个文件在哪 / 干什么」 |
 | **`AGENTS.md`**（本文） | 契约：八条铁律、验证方法、ART 约束、发布纪律 | **动手前** |
-| **`docs/待办.md`** | **还没修的 bug / 未做的项**（2026-12-30 代码审查产出：8 P0 + 3 P1 + 8 次要） | 要干活时先看它 |
+| **`docs/待办.md`** | **还没修的 bug / 未做的项**（§1–§4 = 0.2.11 已修完的 11 条；§5 = 下一批，**现在空**） | 要干活时先看它 |
 | `docs/流程文档.md` | 怎么构建 / 测试 / 发布 / 看云端流水线 | 要跑命令 |
 | `docs/架构文档.md` | 分层架构 + 数据流 + 设计取舍（§3.3 的 L0–L4 设计稿） | 要改设计 |
 | `docs/历史变更.md` | 版本史 / 已做的 / 实测数据 / 消费方状态 | 想知道「为什么这样 / 什么时候做的」 |
@@ -313,8 +314,13 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 
 ## 6. 未完成的（2026-12-30 更新）
 
-**2026-12-30：全量代码审查查出 11 条可复现 bug（8 P0 + 3 P1）+ 8 条次要项**
-→ 全部记在 **[docs/待办.md](docs/待办.md)**（**要干活就先去读那份**）。
+**2026-12-30：全量代码审查查出的 11 条 bug（8 P0 + 3 P1）+ 8 条次要项 → ✅ 0.2.11 全修完**
+（每条都做过反向验证；清单与复现证据留在 [docs/待办.md](docs/待办.md) §1–§4）
+→ **下一批**在 [docs/待办.md](docs/待办.md) §5（现在是空的）。
+
+⚠️ **还没做的两件事**：① 三个消费方升到 **0.2.11**（现在还在 0.2.10）
+② 用 0.2.10 做的产物**重新生成**（尤其走过 `insertBeforeReturn` 的）。
+
 另外还有**两条「要人去网页点」的**（见文末）。已做的一切在 `docs/历史变更.md`。
 
 历史摘要（都已 ✅ —— 留着是为了查「什么时候做的」）：
@@ -327,14 +333,15 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | try/catch 支持 | ✅ 0.1.5 |
 | artifact-pipeline 接字节层 | ✅ `4cf43f2` 起：STEP5 走字节层 |
 | 并入 smali fork（0.2.0） | ✅ 坐标 `com.zzgs219.smali:dexpatcher` + `:dexlib2:3.0.10` |
-| 三个消费方切换 | ✅（现在都在 **0.2.10**） |
+| 三个消费方切换 | ✅（到 0.2.10；**0.2.11 还没升** —— 见 §6 的 ⚠️） |
 | **L0/L1/L2 分级增量（§3.3）** | ✅ **0.2.4 → 0.2.7**（L2 段内 memmove；带 try、负 Δ 都支持） |
 | **结构自检（`DexVerify` 12 条）** | ✅ **0.2.4**（L2）→ **0.2.8**（L3）→ **0.2.10**（L0/L1 + `MarkNative`） |
 | **payload 伪指令（`31t`）** | ✅ **0.2.6** |
 | **`DexEdit.apply` 事务式入口** | ✅ **0.2.5** |
+| **全量代码审查的 11 条 bug（8 P0 + 3 P1）** | ✅ **0.2.11**（35c 的 A 字段 / width 表漏 139 opcode / 10t 符号扩展 / ensureProto / flat / 12b 多点 Δ / interfaces / ins_size；`DexVerify` #5 永真 + #4 无 proto）—— 清单见 `docs/待办.md` |
 | GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
 
-**上面两条「要人去网页点」的**（另：11 条 bug 待办在 [docs/待办.md](docs/待办.md)）：
+**上面两条「要人去网页点」的**（另：3 个消费方升 0.2.11 / 重新生成 0.2.10 的产物 —— 见 §6 开头）：
 
 1. 老 **DexPatcher 独立仓库**（GitHub `zzgs219G/DexPatcher` + CNB `cnb.cool/zzgs219/DexPatcher`）
    要不要 **archived**。2026-12-30 核实：两个都还在、都不是 archived。**建议归档**

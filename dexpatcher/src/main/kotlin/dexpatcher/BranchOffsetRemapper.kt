@@ -281,8 +281,15 @@ internal object BranchOffsetRemapper {
     ): String? {
         // 读旧 offset（还在 built 里，因为原指令是原样拷贝过来的 —— 还没改过）
         val oldOffset: Int = when (fmt) {
+            // ⚠️⚠️ **必须给移位加括号**。`(x and 0xFF00) shr 8 .let { … }` 在 Kotlin 里
+            // 解析成 `x shr (8.let { … })` —— 中缀 `shr` 与 `.let` 同优先级、左结合，
+            // `.let` 作用在**字面量 8** 上（8 < 128 → 返回 8）→ 符号扩展**永不执行**
+            // → `0xFE`（真值 −2）被读成 **254**。
+            // 实测真实 dex（31058 方法）：9574 条负 10t 里 **1619 条**错读后恰好落在
+            // 另一条指令边界 → 静默改指错目标；6348 条越界报错；1607 条落非边界报错。
+            // 简化写法 `built[p].toInt() shr 8` 也对（`Short.toInt()` 已带符号，算术右移）。
             com.android.tools.smali.dexlib2.Format.Format10t ->
-                (built[p].toInt() and 0xFF00) shr 8      // 有符号 8 位
+                ((built[p].toInt() and 0xFF00) shr 8)
                     .let { if (it >= 128) it - 256 else it }
             com.android.tools.smali.dexlib2.Format.Format20t,
             com.android.tools.smali.dexlib2.Format.Format21t,

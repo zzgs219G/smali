@@ -272,7 +272,82 @@ class AddMethodToExistingClassTest {
             "用了 v0 → registers_size 至少 1（原先算成 0）",
             1, m.implementation!!.registerCount,
         )
-        assertEquals("static 方法 → ins_size 0", 0, 0)
+        // ⚠️ 原先这里是 `assertEquals("static 方法 → ins_size 0", 0, 0)` —— **恒真断言**
+        //    （两边都是字面量 0，从没检查过那个方法）。2026-12-30 审查修掉：
+        //    真去读产物里的 ins_size（static 方法 = 0）。
+        assertEquals(
+            "static 方法 → ins_size 0（真读产物，不是恒真断言）",
+            0, insSizeOf(r.dex, "Lt/Host;", "<clinit>"),
+        )
+    }
+
+    /** 读产物里某个方法的 `ins_size`（`code_item` 头 +2 的 u16）。 */
+    private fun insSizeOf(dex: ByteArray, cls: String, name: String): Int {
+        val m = SynthDex.parse(dex).classes.first { it.type == cls }
+            .methods.first { it.name == name }
+        val co = SynthDex.codeOff(dex, cls, name)
+        return DexBuffer(dex).u16(co + DexFormat.CI_INS_SIZE)
+    }
+
+    /**
+     * ⚠️⚠️ **35c 的 A 字段（寄存器个数）在 unit0 的 bit12..15**，G（第 5 个寄存器）在 bit8..11。
+     * `highestRegisterUsed` 曾写 `val cnt = (u0 ushr 8) and 0xF`（读到 G，多数为 0）
+     * → 循环一次不跑 → 返回 **-1** → `registers_size` 被算成 `ins_size`（小）→
+     * 指令里用的寄存器号**超出** registers_size → ART verifier 拒收
+     * （`invalid reg index`）。dex 合法、dexlib2 能读、`DexVerify` clean。
+     *
+     * 实测（2026-12-30 审查）：真实 dex 上 `FastInjector.tryInject(replaceBody=true)`
+     * 把 `xiApplication.onCreate`（regs=11）压成 regs=1，而指令仍用 v10。
+     * 90 组 (regs, ins) 排列里 90 组全算错 —— 只有 31c 的那条用例覆盖不到它。
+     */
+    @Test
+    fun `highestRegisterUsed 的 35c 必须按 A 字段算个数（不能读成 G）`() {
+        val ops = com.android.tools.smali.dexlib2.Opcodes.getDefault()
+        // invoke-static {v10}（A=1, G=0）→ u0 = 0x1071, u2 = C = 10（低 nibble）
+        //   ⚠️ 10 需要 4 位以上，35c 的 C 只有 4 位 → v10 得放 D? 不，C 是低 nibble，
+        //   10 = 0xA 仍在 4 位内（0..15）→ 用 C=10。
+        val insns = shortArrayOf(
+            (0x71 or (1 shl 12)).toShort(), 0, 0x000A, // invoke-static {v10}
+            (0x0e).toShort(),                          // return-void
+        )
+        assertEquals(
+            "35c {v10} → 最大寄存器号 10（A 读成 G 会返回 -1）",
+            10, PoolInjector.highestRegisterUsed(insns, ops),
+        )
+        // 双实参 {v1, v2}：A=2 → u0 = 0x2071；u2 = C | D<<4 = 1 | 2<<4 = 0x21
+        val two = shortArrayOf(
+            (0x71 or (2 shl 12)).toShort(), 0, 0x0021,
+            (0x0e).toShort(),
+        )
+        assertEquals("35c {v1,v2} → 2", 2, PoolInjector.highestRegisterUsed(two, ops))
+    }
+
+    /**
+     * ⚠️ 新方法的 `ins_size` 必须按 **`J`/`D` 各占 2 个寄存器**算
+     * （`MethodUtil.getParameterRegisterCount`）—— 不是 `paramTypes.size`。
+     * 原先写 `m.paramTypes.size + (if isStatic 0 else 1)` → `(I, J)` 算出 3（应 4）
+     * → ins_size / registers_size 都偏小 → ART 拒。
+     */
+    @Test
+    fun `新方法的 ins_size 必须按 J 和 D 各占 2 个寄存器算`() {
+        val dex = SynthDex.host()
+        val r = DexClassBuilder.addMethodsToClasses(
+            dex,
+            listOf(
+                DexClassBuilder.TargetMethod(
+                    "Lt/Host;",
+                    // 非 static 的 (I, J) → this(1) + I(1) + J(2) = 4
+                    DexClassBuilder.Method(
+                        name = "wide", paramTypes = listOf("I", "J"), returnType = "V",
+                        accessFlags = 0x1, insns = shortArrayOf(RETURN_VOID),
+                    ),
+                ),
+            ),
+        ) as DexClassBuilder.Result.Ok
+        assertEquals(
+            "ins_size = this(1) + I(1) + J(2) = 4（原先算出 3）",
+            4, insSizeOf(r.dex, "Lt/Host;", "wide"),
+        )
     }
 
     /** 走**公开入口** [DexClassBuilder.addMethodsToClasses]（`PoolInjector` 是 internal）。 */

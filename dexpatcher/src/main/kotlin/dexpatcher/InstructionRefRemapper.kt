@@ -60,6 +60,12 @@ internal object InstructionRefRemapper {
      *                   被搬到了新位置，`instructionStart` 在原位置已无效，
      *                   必须按新位置重算。空表示没有搬移。
      * @return 空列表表示没有需要改的（也说明定位失败，调用方应视为异常）
+     *
+     * ⚠️ 0.2.11 删掉了 5 个**从未被用过**的 lambda 形参
+     *    （`stringIdx` / `typeIdx` / `fieldIdx` / `methodIdx` / `protoIdx`）。
+     *    它们曾经是「按 reference 对象查池」的实现用的，后来改成**直接读指令字节里的索引**
+     *    （见下面 `rawIdx`）之后就没用了；留着会让下一个改这里的人以为
+     *    「传了查表能力」——实际传的是 `{ -1 }`（永远查不到）。
      */
     fun collect(
         dexFile: com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile,
@@ -68,11 +74,6 @@ internal object InstructionRefRemapper {
          * `reference` 对象 —— 后者每次都要拼字符串，9 万条指令下来是几十万次分配。
          */
         input: ByteArray,
-        stringIdx: (String) -> Int,
-        typeIdx: (String) -> Int,
-        fieldIdx: (String, String, String) -> Int,
-        methodIdx: (String, String, List<String>, String) -> Int,
-        protoIdx: (List<String>, String) -> Int,
         codeOffMap: Map<Int, Int> = emptyMap(),
         /**
          * 各类索引的新旧对照表。用来**跳过索引没变的指令**。

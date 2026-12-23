@@ -175,7 +175,10 @@ object DexPatcher {
         // ⚠️ 必须同时看 `newInsns` 与 `prefixInsns`：整段替换打桩时
         // `prefixInsns` 为 null、`newInsns` 非 null，只看前者会漏算。
         val insnsToScan = req.prefixInsns ?: req.newInsns
-        val outsNeeded = maxOf(oldOuts, insnsToScan?.let { estimateOuts(it) } ?: 0)
+        val outsNeeded = maxOf(
+            oldOuts,
+            insnsToScan?.let { estimateOuts(it, DexOpcodes.forBytes(dexBytes)) } ?: 0,
+        )
 
         // ⚠️ `debugInfoOff` 必须原样保留（见 [CodeItemBuilder.build] 的注释）：
         // 不传（默认 0）会让这个方法的行号 / 局部变量表直接丢，
@@ -607,10 +610,8 @@ object DexPatcher {
      * `0x73` 与 `0x79` 是未使用。第一版把 0x74..0x78 也算成了 35c、
      * 又把 0x73/0x79 当成 3rc——那样算出来的 outs_size 会是错的。
      */
-    private fun estimateOuts(insns: ShortArray): Int = InstructionEncoder.requiredOuts(insns)
-
-    /** 一条指令占几个 16 位字。委托给 [InstructionEncoder]，避免两套宽度表漂移。 */
-    private fun instructionWidth(unit: Int): Int = InstructionEncoder.width(unit)
+    private fun estimateOuts(insns: ShortArray, ops: com.android.tools.smali.dexlib2.Opcodes): Int =
+        InstructionEncoder.requiredOuts(insns, ops)
 
     // ────────────────────────── 校验值与工具 ──────────────────────────
 

@@ -263,8 +263,16 @@ class InjectionRegressionTest {
             (0x71 or (5 shl 12)).toShort(), 0, 0,   // invoke-static {v0..v4}
             0x0E00.toShort(),                        // return-void
         )
-        assertEquals("应取最大实参个数", 5, InstructionEncoder.requiredOuts(insns))
-        assertEquals("空指令序列需求为 0", 0, InstructionEncoder.requiredOuts(shortArrayOf()))
+        assertEquals(
+            "应取最大实参个数", 5,
+            InstructionEncoder.requiredOuts(insns, com.android.tools.smali.dexlib2.Opcodes.getDefault()),
+        )
+        assertEquals(
+            "空指令序列需求为 0", 0,
+            InstructionEncoder.requiredOuts(
+                shortArrayOf(), com.android.tools.smali.dexlib2.Opcodes.getDefault()
+            ),
+        )
     }
 
     // ────────────────────────── P1-1 ──────────────────────────

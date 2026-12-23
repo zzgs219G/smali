@@ -78,11 +78,18 @@ object DexVerify {
         }
         try {
             checkHeaderAndHashes(dex, ::bad)
-            val items = runCatching { DexWalk.mapItems(dex).sortedBy { it.offset } }
+            val rawItems = runCatching { DexWalk.mapItems(dex) }
                 .getOrElse {
                     bad(5, "map_list 读不出来：${it.message}")
                     return finish(problems)
                 }
+            // ⚠️⚠️ **`checkMapOrder` 必须拿「文件顺序」的列表**（`rawItems`）——
+            //    ART 的 `CheckMap` 查的是 map_list 条目在**文件里**的 offset 严格递增。
+            //    原先这里把列表 `sortedBy { it.offset }` 之后传给所有检查项 →
+            //    「递增」判据**永真**（实测：把 map 第 1/2 项在文件里互换、
+            //    ART 会拒 → `DexVerify` 仍 clean）。排序只给**别的**检查项用
+            //    （它们要 `items[i+1]` 是「物理上下一段」）。
+            val items = rawItems.sortedBy { it.offset }
             // ⚠️ **每段只 walk 一遍**（0.2.5 优化）：原先是 3 遍
             //    （checkSectionWalking / checkAlignmentsAndPadding / checkReferenceIntegrity
             //      各走一次）—— 实测 7259004 字节的 dex 上 walk 3 遍共 ~25ms。
@@ -98,7 +105,7 @@ object DexVerify {
                             "${it.message}")
                     }
             }
-            checkMapOrder(dex, items, ::bad)
+            checkMapOrder(dex, rawItems, ::bad)
             checkSectionWalking(dex, items, walked, ::bad)
             checkAlignmentsAndPadding(dex, items, walked, ::bad)
             checkDataRange(dex, items, ::bad)
@@ -313,6 +320,36 @@ object DexVerify {
             prevT = d
         }
 
+        // ①b proto_ids 按 (return_type_idx, 参数 type 序列) 递增。
+        // ⚠️ 0.2.11 补：原先这里**只查 string/type/field/method 四张**，但注释与文档
+        //    都写「六张 id 表」（连 class_defs 都算进去了 —— 它不是 id 表，检查#11 单独管）。
+        //    实测：把 proto_ids 两项对调 → `DexVerify` 仍 clean，但 ART 会拒。
+        //    比较规则照 dex 规范（与 PoolInjector 的 ProtoEntry.compareTo 同源）：
+        //    return_type_idx 比完再逐个比 parameters 的 type_idx（短的在前）。
+        val protoSize = b.u32AsInt(DexFormat.H_PROTO_IDS_SIZE, "ps")
+        val protoOff = b.u32AsInt(DexFormat.H_PROTO_IDS_OFF, "po")
+        var prevP: Pair<Int, List<Int>>? = null
+        for (i in 0 until protoSize) {
+            val o = protoOff + i * 12
+            val retIdx = b.u32AsInt(o + 4, "return_type_idx")
+            val paramsOff = b.u32AsInt(o + 8, "parameters_off")
+            val params: List<Int> = if (paramsOff == 0) emptyList() else {
+                val n = b.u32AsInt(paramsOff, "type_list size")
+                List(n) { k -> b.u16(paramsOff + 4 + k * 2) }
+            }
+            val cur = retIdx to params
+            val pp = prevP
+            if (pp != null) {
+                // 字典序比较：先 return_type_idx，再参数列表（逐元素，短的在前）
+                val cmp = compareProto(pp, cur)
+                if (cmp >= 0) {
+                    bad(4, "proto_ids 未按 (return_type_idx, 参数) 递增：第 $i 项 $cur <= 前一项 $pp")
+                    break
+                }
+            }
+            prevP = cur
+        }
+
         val fieldSize = b.u32AsInt(DexFormat.H_FIELD_IDS_SIZE, "fs")
         val fieldOff = b.u32AsInt(DexFormat.H_FIELD_IDS_OFF, "fo")
         var prevF: Triple<Int, Int, Int>? = null
@@ -345,6 +382,19 @@ object DexVerify {
         if (a.first != b.first) return a.first - b.first
         if (a.second != b.second) return a.second - b.second
         return a.third - b.third
+    }
+
+    /**
+     * `proto_ids` 的排序判据：先比 `return_type_idx`，再逐个比参数的 `type_idx`
+     * （短的在前）。与 `PoolInjector` 的 `ProtoEntry.compareTo` 同源。
+     */
+    private fun compareProto(a: Pair<Int, List<Int>>, b: Pair<Int, List<Int>>): Int {
+        if (a.first != b.first) return a.first - b.first
+        val n = minOf(a.second.size, b.second.size)
+        for (i in 0 until n) {
+            if (a.second[i] != b.second[i]) return a.second[i] - b.second[i]
+        }
+        return a.second.size - b.second.size
     }
 
     // ────────────────────── 11：class_def 的先后（ART `CheckInterClassDefItem`）──────────────────────

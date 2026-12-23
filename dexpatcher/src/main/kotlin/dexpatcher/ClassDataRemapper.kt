@@ -113,8 +113,18 @@ internal object ClassDataRemapper {
         fun remapMethods(list: List<Triple<Int, Long, Long>>): List<Triple<Int, Long, Long>> =
             list.map { (idx, flags, off) ->
                 // code_off 也要换成新位置（带 try 的方法其 code_item 被搬到了末尾）
+                //
+                // ⚠️ 0.2.11：查不到就**报错**（原来是 `?: off` 静默保留旧值）。
+                //    旧值是**原文件**的绝对偏移，写进新文件就是越界/指到别的段 ——
+                //    dexlib2 能读、段级自检可能全绿，只有真机炸。
+                //    正常路径不该缺项：`absCodeOffMap` 是 movedCodeItems 的全量映射，
+                //    而每个 code_item 都必须在新文件里重新定位。
                 val newOff = if (off > 0) {
-                    maps.codeOffMap[off.toInt()]?.toLong() ?: off
+                    maps.codeOffMap[off.toInt()]?.toLong()
+                        ?: throw IllegalStateException(
+                            "class_data 里 code_off=$off 在 codeOffMap 里找不到新位置" +
+                                "（该 code_item 没有被重新定位）"
+                        )
                 } else off
                 Triple(maps.methodMap[idx], flags, newOff)
             }.sortedBy { it.first }

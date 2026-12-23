@@ -196,14 +196,12 @@ internal object InstructionEncoder {
     /**
      * 一组指令需要的 `outs_size`（本方法调别的方法时最多用掉多少个参数寄存器）。
      *
-     * 判据是**扫描 `invoke-*` 的寄存器个数**，取最大值：
+     * 判据是**扫描 `invoke-*` 的寄存器个数**，取最大值。**判据走 dexlib2 的 `Format`**
+     * （不是手写 opcode 范围 —— 见 [width] 的注释：手写表漏了 139 个 opcode）：
      * ```
-     * 0x6e invoke-virtual    0x6f invoke-super     0x70 invoke-direct
-     * 0x71 invoke-static     0x72 invoke-interface         ← 35c：个数在 A（unit0 bit12..15）
-     * 0x74 invoke-virtual/r  0x75 invoke-super/r   0x76 invoke-direct/r
-     * 0x77 invoke-static/r   0x78 invoke-interface/r       ← 3rc：个数在 AA（unit0 bit8..15）
+     * Format35c / 35mi / 35ms / 45cc   ← 个数在 A（unit0 bit12..15）
+     * Format3rc / 3rmi / 3rms / 4rcc   ← 个数在 AA（unit0 bit8..15）
      * ```
-     * `0x73`/`0x79` 是未使用。
      *
      * 【为什么不能只看新插入的那几条】`outs_size` 是「本方法整体」的上限。
      * 插了 `invoke-static {p0, p0}` 而原方法 `outs_size=0`，ART 校验器直接拒收
@@ -212,37 +210,86 @@ internal object InstructionEncoder {
      *
      * 【偏大没关系】`outs_size` 偏大只会多占几个寄存器槽；偏小才会被拒。
      * 所以取 `max(原值, 本序列需求)`。
+     *
+     * @param ops 该 dex 自己的 `Opcodes`（`DexOpcodes.forBytes(dex)`）——
+     *            ⚠️ 不能省略：同一个字在不同 dex 版本是不同指令
      */
-    fun requiredOuts(insns: ShortArray): Int {
+    fun requiredOuts(insns: ShortArray, ops: com.android.tools.smali.dexlib2.Opcodes): Int {
         var max = 0
         var i = 0
         while (i < insns.size) {
             val unit = insns[i].toInt() and 0xFFFF
-            val op = unit and 0xFF
-            when {
-                op in 0x6E..0x72 -> {
-                    val count = (unit ushr 12) and 0xF
-                    if (count > max) max = count
-                    i += 3
+            val opcode = DexOpcodes.opcodeAt(ops, unit)
+            if (opcode != null) {
+                val fmt = opcode.format
+                when (fmt) {
+                    com.android.tools.smali.dexlib2.Format.Format35c,
+                    com.android.tools.smali.dexlib2.Format.Format35mi,
+                    com.android.tools.smali.dexlib2.Format.Format35ms,
+                    com.android.tools.smali.dexlib2.Format.Format45cc,
+                    -> {
+                        val count = (unit ushr 12) and 0xF
+                        if (count > max) max = count
+                    }
+                    com.android.tools.smali.dexlib2.Format.Format3rc,
+                    com.android.tools.smali.dexlib2.Format.Format3rmi,
+                    com.android.tools.smali.dexlib2.Format.Format3rms,
+                    com.android.tools.smali.dexlib2.Format.Format4rcc,
+                    -> {
+                        val count = (unit ushr 8) and 0xFF
+                        if (count > max) max = count
+                    }
+                    else -> Unit
                 }
-                op in 0x74..0x78 -> {
-                    val count = (unit ushr 8) and 0xFF
-                    if (count > max) max = count
-                    i += 3
-                }
-                else -> i += width(unit)
             }
+            // 宽度（含 payload 整块跳过 —— 否则会走位错、吃掉后面的 invoke）
+            i += widthAt(insns, i, ops)
         }
         return max
     }
 
-    /** 一条指令占几个 16 位字。只需覆盖 invoke 与常见形态。 */
-    fun width(unit0: Int): Int = when (unit0 and 0xFF) {
-        0x02, 0x05, 0x08, 0x13, 0x15, 0x16, 0x19, 0x1A, 0x1C, 0x1F -> 2
-        0x03, 0x06, 0x09, 0x14, 0x17, 0x1B, 0x24, 0x25, 0x26, 0x2A, 0x2B, 0x2C,
-        0x6E, 0x6F, 0x70, 0x71, 0x72, 0x74, 0x75, 0x76, 0x77, 0x78,
-        -> 3
-        0x18 -> 5
-        else -> 1
+    /**
+     * 一条指令占几个 16 位字。
+     *
+     * ⚠️⚠️ 判据是 dexlib2 的 **`Format.size`**（权威）——**别手写 opcode 表**。
+     * 手写表曾漏掉 **139 个 opcode**（`if-*` / `instance-of` / `new-instance` /
+     * `aget..sput` / `add-int..` / `goto/16` / `invoke-*-quick` 全被当 1 字）→
+     * 解码走位错 → 下一条 invoke 被吃掉 → `outs_size` 算小（ART `outs_size too small`）、
+     * `endsOnBoundary` 把半条指令判成「在边界上」。
+     * 判据同 [RegisterRenumber] / [BranchOffsetRemapper]（它们早就用 Format 了）。
+     *
+     * @param ops **该 dex 自己的** `Opcodes`（`DexOpcodes.forBytes(dex)`）。
+     *            ⚠️ 不能用 `Opcodes.getDefault()`（api 20）：同一个字在不同版本是不同
+     *            指令 —— 0xfc 在 035 是 `iput-object-volatile`(22c→2 字)、
+     *            在 039 是 `invoke-custom`(35c→3 字)。
+     * @return 1..5；认不出的字返回 1（不抛）
+     */
+    fun width(unit0: Int, ops: com.android.tools.smali.dexlib2.Opcodes): Int {
+        val opcode = DexOpcodes.opcodeAt(ops, unit0 and 0xFFFF) ?: return 1
+        val sz = opcode.format.size
+        return if (sz <= 0) 1 else sz / 2
+    }
+
+    /**
+     * `insns[at..]` 这条指令占几个字 —— **能处理 payload 伪指令**（它没有固定宽度）。
+     *
+     * 为什么需要 `insns`/`at`：payload（`packed-switch` / `sparse-switch` / `array-payload`）
+     * 的 `Format.size == -1`，长度要从它的**数据**算（见 [BranchOffsetRemapper.payloadLength]）。
+     * `requiredOuts` / `highestRegisterUsed` 都要走完整个指令流（含原方法的指令 ——
+     * 实测真实 dex 里 6.9% 的方法含 `31t`），遇到 payload 必须整块跳过。
+     *
+     * 认不出 → 返回 1（不抛；调用方的循环靠 `i` 前进不会死循环）。
+     */
+    fun widthAt(
+        insns: ShortArray,
+        at: Int,
+        ops: com.android.tools.smali.dexlib2.Opcodes,
+    ): Int {
+        val u0 = insns[at].toInt() and 0xFFFF
+        val opcode = DexOpcodes.opcodeAt(ops, u0) ?: return 1
+        val fmt = opcode.format
+        if (fmt.size > 0) return fmt.size / 2
+        // payload 伪指令：长度从数据算
+        return BranchOffsetRemapper.payloadLength(insns, at, fmt) ?: 1
     }
 }

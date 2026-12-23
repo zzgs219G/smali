@@ -26,7 +26,7 @@ code_item / class_data_item（或重建索引段）→ 原位改几个 4 字节�
 | `DexEdit.replaceInsns` | 等长改写指令（**L0/L1**：等长或更短，零偏移变化） |
 | `DexEdit.prependInsns` | **L2**：段内 memmove 往方法开头插指令（**不动池**，比 L3 快 4~6 倍；0.2.5 起支持带 try、0.2.7 起支持负 Δ） |
 | `DexEdit.apply(edits, policy)` | **事务式**统一入口：一批 edits 一次写盘，任一失败整批失败（0.2.5） |
-| `DexVerify.check` | **结构自检**（ART 的 12 条判据）。0.2.4 起 L2 调、0.2.8 起 L3 调、0.2.10 起 L0/L1 与 `MarkNative` 也调 |
+| `DexVerify.check` | **结构自检**（ART 的 12 条判据）。0.2.4 起 L2 调、0.2.8 起 L3 调、0.2.10 起 L0/L1 与 `MarkNative` 也调；**0.2.11 起 #4 补了 proto_ids 排序、#5 不再被 `sortedBy` 中和** |
 
 ## 怎么引（消费方）
 
@@ -39,7 +39,7 @@ maven {
 
 // build.gradle.kts
 dependencies {
-    implementation("com.zzgs219.smali:dexpatcher:0.2.10")
+    implementation("com.zzgs219.smali:dexpatcher:0.2.11")
 }
 ```
 
@@ -49,7 +49,7 @@ Gradle 会经 **pom 的传递依赖** 自动拉来 `com.zzgs219.smali:dexlib2:3.
 
 | 制品 | 坐标 | 内容 |
 |---|---|---|
-| dexpatcher | `com.zzgs219.smali:dexpatcher:0.2.10` | 150 class（含内部类，33 个顶层） |
+| dexpatcher | `com.zzgs219.smali:dexpatcher:0.2.11` | 150 class（含内部类，33 个顶层） |
 | dexlib2 | `com.zzgs219.smali:dexlib2:3.0.10` | 992 class（同仓 `dexlib2/` 源码编的） |
 
 **一模块一制品**：不要试图把 dexlib2 的 class 打进 dexpatcher 的 jar（试过，已撤回）。
@@ -58,7 +58,7 @@ Gradle 会经 **pom 的传递依赖** 自动拉来 `com.zzgs219.smali:dexlib2:3.
 
 | 消费方 | 怎么用本库 | 在哪 |
 |---|---|---|
-| **jian_box**（Android App） | Gradle `api(libs.dexpatcher)`，坐标 `com.zzgs219.smali:dexpatcher:0.2.10` | `~/克隆仓库x/jian_box/gradle/libs.versions.toml` |
+| **jian_box**（Android App） | Gradle `api(libs.dexpatcher)` —— ⚠️ 现在写的是 **0.2.10**（0.2.11 已发，待升） | `~/克隆仓库x/jian_box/gradle/libs.versions.toml` |
 | **artifact-pipeline**（APK 加固流水线） | `tools/dexpatcher.jar` 直接放 jar + Python + Java 桥（`ProtectBridge.java`） | `~/克隆仓库x/artifact-pipeline/tools/` |
 | **Dex2C** | 同上（`tools/dexpatcher.jar` + `d2cbridge/Main.java`） | `~/克隆仓库x/Dex2C/tools/` |
 

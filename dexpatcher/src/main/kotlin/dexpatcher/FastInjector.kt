@@ -540,9 +540,9 @@ object FastInjector {
             ?: return Result.NotApplicable(
                 "${methodName}${methodSignature} 不存在或无方法体，需要全量写入来新建"
             )
-        if (DexPatcher.hasTryBlocks(dexBytes, header.codeOff)) {
-            // 头插 prefix 是单一 delta，PoolInjector 会跟着平移 try 区间 —— 支持
-        }
+        // 注：带 try/catch 的方法**能**走这条路（头插 prefix 是单一 delta，
+        // PoolInjector 会跟着平移 try 区间）。原先这里有个空的 `if (hasTryBlocks…) {}`
+        // 只是注释容器（0.2.5 起支持），0.2.11 删掉。
         if (header.registersSize <= header.insSize) {
             return Result.NotApplicable(
                 "${methodName} 没有局部寄存器（registers_size=${header.registersSize}, " +

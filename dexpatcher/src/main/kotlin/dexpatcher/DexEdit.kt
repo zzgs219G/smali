@@ -225,6 +225,7 @@ object DexEdit {
         newInsns: ShortArray,
     ): Result {
         val src = DexBuffer(dexBytes)
+        val ops = DexOpcodes.forBytes(dexBytes)
         val header = DexPatcher.codeHeader(dexBytes, classType, methodName, methodSignature)
             ?: return Result.NotApplicable("找不到方法 $classType->$methodName$methodSignature")
         val codeOff = header.codeOff
@@ -241,15 +242,15 @@ object DexEdit {
         if (newInsns.isEmpty()) {
             return Result.NotApplicable("新指令为空：至少需要一条 return 指令（不自动补）")
         }
-        if (!endsOnBoundary(newInsns)) {
+        if (!endsOnBoundary(newInsns, ops)) {
             var i = 0
-            while (i < newInsns.size) i += InstructionEncoder.width(newInsns[i].toInt() and 0xFF)
+            while (i < newInsns.size) i += InstructionEncoder.widthAt(newInsns, i, ops)
             return Result.NotApplicable("新指令序列长度 ${newInsns.size} 不是合法指令边界（解码到 $i 字）")
         }
 
         // outs_size：新调用可能要更多
         val oldOuts = src.u16(codeOff + DexFormat.CI_OUTS_SIZE)
-        val needOuts = InstructionEncoder.requiredOuts(newInsns)
+        val needOuts = InstructionEncoder.requiredOuts(newInsns, ops)
         val outs = maxOf(oldOuts, needOuts)
 
         val out = dexBytes.copyOf()
@@ -327,7 +328,8 @@ object DexEdit {
         stringIdxs: List<Int> = emptyList(),
     ): Result {
         if (newInsns.isEmpty()) return Result.NotApplicable("新指令为空")
-        if (!endsOnBoundary(newInsns)) {
+        val ops0 = DexOpcodes.forBytes(dexBytes)
+        if (!endsOnBoundary(newInsns, ops0)) {
             return Result.NotApplicable("新指令序列长度 ${newInsns.size} 不是合法指令边界")
         }
         val src = DexBuffer(dexBytes)
@@ -452,11 +454,14 @@ object DexEdit {
         val oldOuts = src2.u16(co2 + DexFormat.CI_OUTS_SIZE)
 
         // registers_size：replaceBody 时原寄存器数为原指令定的 → 按新指令重算
-        val regs = if (replaceBody) maxOf(insSize, PoolInjector.highestRegisterUsed(prefix) + 1) else oldRegs
+        val ops2 = DexOpcodes.forBytes(work)
+        val regs = if (replaceBody) {
+            maxOf(insSize, PoolInjector.highestRegisterUsed(prefix, ops2) + 1)
+        } else oldRegs
         val outs = maxOf(
             oldOuts,
-            InstructionEncoder.requiredOuts(prefix),
-            if (replaceBody) 0 else InstructionEncoder.requiredOuts(oldInsns),
+            InstructionEncoder.requiredOuts(prefix, ops2),
+            if (replaceBody) 0 else InstructionEncoder.requiredOuts(oldInsns, ops2),
         )
 
         val oldLen = DexWalk.itemLength(work, DexFormat.TYPE_CODE_ITEM, co2)
@@ -551,10 +556,13 @@ object DexEdit {
     // ────────────────────── 小工具 ──────────────────────
 
     /** 新指令是否正好收在指令边界上（最后一条的宽度不越界）。 */
-    private fun endsOnBoundary(insns: ShortArray): Boolean {
+    private fun endsOnBoundary(
+        insns: ShortArray,
+        ops: com.android.tools.smali.dexlib2.Opcodes,
+    ): Boolean {
         var i = 0
         while (i < insns.size) {
-            val w = InstructionEncoder.width(insns[i].toInt() and 0xFF)
+            val w = InstructionEncoder.widthAt(insns, i, ops)
             if (i + w > insns.size) return false
             i += w
         }
