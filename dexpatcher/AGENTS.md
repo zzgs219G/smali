@@ -15,7 +15,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 ```
 <smali fork>/
 ├── dexlib2/ dexlib2…       ← 上游模块（一行不改）
-├── dexpatcher/            ← 本目录（我们的 26 个 .kt + 本文档）
+├── dexpatcher/            ← 本目录（我们的 28 个 .kt + 本文档）
 │   ├── src/main/kotlin/dexpatcher/    ← 原来的 src/main/kotlin
 │   ├── src/test/kotlin/dexpatcher/
 │   ├── version.env                    ← 原来是 local-build/version.env
@@ -40,7 +40,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 | # | 铁律 | 违反的代价 |
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 102 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 152 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -99,7 +99,7 @@ java -cp "/tmp/dp-classes:/tmp/dp-test-classes:$STD:$DEXLIB:$JUNIT:$HAM" \
 > 缺 `kotlin-reflect` 会抛 `NoSuchMethod`。上面 4 个 `$KC:$STD:$REF:$COR:$ANN` 缺一不可。
 > `jansi` 的 `UnsatisfiedLinkError` 噪音可忽略（不影响编译）。
 
-**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / 102 条 / 13 skip）：
+**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **152 条** / skipped=0）：
 
 ```bash
 cd <smali fork 根>
@@ -113,7 +113,7 @@ cd <smali fork 根>
 ```bash
 java ... org.junit.runner.JUnitCore <类...>    # 打印 OK (102 tests)
 ```
-这**不代表** 102 条都跑了：`assumeTrue` 的失败在 JUnitCore 里仍是 `OK`。
+这**不代表**都跑了：`assumeTrue` 的失败在 JUnitCore 里仍是 `OK`。
 
 **判据**：写一个 `RunListener` 数 `testAssumptionFailure`：
 
@@ -125,7 +125,7 @@ public void testAssumptionFailure(Failure f) { skipped++; }
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
 `java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
-把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex`）后 **102 条全跑、skipped=0**（实测）
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **152 条全跑、skipped=0**（实测）
 —— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）
@@ -179,7 +179,11 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 
 **`FastInjector` 的注释曾写「能增量 → DexPatcher.replaceCode」是错的**（代码走 `PoolInjector`）。
 
-### 2.1b 公开 API 一览（8 个能力，给消费方用）
+### 2.1b 公开 API 一览（给消费方用）
+
+> ⚠️ **0.2.2 起 `DexCallInjector` 已删**：`Spec` → `FastInjector.Spec`、
+> `containsClass` → `DexQuery.containsClass`、`replaceBody` / 方法不存在
+> 都走 `PoolInjector`（0.2.1 起）。0.2.x 新增 4 个入口见下表最后 4 行。
 
 | 对象 | 做什么 | 谁在用 |
 |---|---|---|
@@ -193,6 +197,11 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（**支持带 try**） | → artifact-pipeline 第③层 |
 | `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
+| **`FastInjector.Spec`**（0.2.2 搬来） | 一次注入的规格（ownerType/methodName/methodSignature/calls/replaceBody） | 三个消费方都传它 |
+| **`DexQuery`**（0.2.2 新） | 只读查询：`classInfo` / `classNames` / `headerCounts` / `integrity` / `findClassDex` / `containsClass` | jian_box（想删它的 ClassInspector/PackIntegrity）；Dex2C 用 containsClass |
+| **`Idempotency.isAlreadyInjected`**（0.2.2 新） | 「方法开头是不是已经是我们那条 invoke」（幂等判定） | jian_box（想删它的 InjectIdempotency） |
+| **`FastInjector.setBodyToString`**（0.2.2 新） | 方法体 → `const-string v0, <串>` + `return-object v0` | jian_box（想删 PayloadBaker 的 dex 那半） |
+| **`DexPatcher.superclassOf`**（0.2.1 新） | 取类的父类描述符（「新建方法要不要补 invoke-super」用） | `FastInjector.createMethod` 内部用 |
 
 ✅ **0.1.9 起 `DexClassBuilder` 支持 tries**（`Method.tries: List<TryBlock>`）。
 默认路径**仍然**把注入类写进 `classesN+1`（这是标准做法）；合进大 dex 是
@@ -228,7 +237,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 
 ## 3. 代码结构约束
 
-- **单层包 `dexpatcher`**（不嵌 `com.xixin.*`）。26 个 main 文件平铺。
+- **单层包 `dexpatcher`**（不嵌 `com.xixin.*`）。28 个 main 文件平铺。
 - **无 `import android.*`**（0 处）。这是 `java-library` 而非 `android-library` 的前提。
 - 依赖：`api(project(":dexlib2"))`（**同仓源码，只用于读**）+ kotlin-stdlib。
   发布后的 pom 会写成 `com.zzgs219.smali:dexlib2:3.0.10`。
