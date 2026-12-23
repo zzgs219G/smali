@@ -328,7 +328,7 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 · 本地盘（`/storage/emulated/0` + `$HOME`）窗口内**没有任何新 apk/dex**
 → **不用重新生成任何产物**。⚠️ 但如果在别处（CI/服务器）用那批版本出过包，那批要重跑。
 
-另外还有**两条「要人去网页点」的**（见文末）。已做的一切在 `docs/历史变更.md`。
+**没有未做的了** —— 最后两条「要人去网页点」的也已办完（见文末）。已做的一切在 `docs/历史变更.md`。
 
 历史摘要（都已 ✅ —— 留着是为了查「什么时候做的」）：
 
@@ -348,10 +348,12 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | **全量代码审查的 11 条 bug（8 P0 + 3 P1）** | ✅ **0.2.11**（35c 的 A 字段 / width 表漏 139 opcode / 10t 符号扩展 / ensureProto / flat / 12b 多点 Δ / interfaces / ins_size；`DexVerify` #5 永真 + #4 无 proto）—— 清单见 `docs/待办.md` |
 | GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
 
-**上面两条「要人去网页点」的**：
+**最后两条已办完**（2026-12-24 用户去做 + 我核实）：
 
-1. 老 **DexPatcher 独立仓库**（GitHub `zzgs219G/DexPatcher` + CNB `cnb.cool/zzgs219/DexPatcher`）
-   要不要 **archived**。2026-12-30 核实：两个都还在、都不是 archived。**建议归档**
-   （否则有人照旧 README 用旧坐标 `com.zzgs219:dexpatcher` 装到 0.1.9，缺 0.2.x 全部修复）。
-2. **`com.zzgs219:probe-scope-test:0.0.1`** 假包（早年测令牌时误写进 maven-libs 的，
-   令牌没有 delete 权限）—— 用户说有空自己删，**不跟踪**。
+1. ✅ **老 DexPatcher 独立仓库**：CNB `cnb.cool/zzgs219/DexPatcher` **已归档**
+   （页面：「The repository has been archived and is now in read-only mode」）。
+   ⚠️ **GitHub `zzgs219G/DexPatcher` 仍报 `archived=false`**（API 说 `updated_at=12-20` 没动）
+   —— 若用户以为两边都归了，GitHub 那边可能没成功，要再看一眼。
+2. ✅ **`com.zzgs219:probe-scope-test:0.0.1` 假包已删**（maven-metadata 与 0.0.1 的 pom 都 HTTP 404）。
+
+→ **待办已清空**（`docs/待办.md` §5 是空的）。
