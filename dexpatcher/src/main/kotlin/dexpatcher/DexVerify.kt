@@ -33,6 +33,7 @@ import java.util.zip.Adler32
  * | 9 | `data_off`/`data_size` 覆盖所有 data 段 | ❌ |
  * | 10 | `map_list` 是文件最后一项 | ❌ |
  * | 11 | `class_def` 的父类/接口必须先于实现（`CheckClassDefOrdering`） | ❌ |
+ * | 12 | **引用完整性**：每个绝对偏移字段都指向某个 item 的**起点** | ❌ |
  *
  * ⚠️ **不是全量校验器**：它**不**验证字节码语义（寄存器类型、`outs_size` 是否够、
  * 分支目标是否落在指令边界）。那些是 ART verifier 的活，只能在真机上确认
@@ -68,6 +69,7 @@ object DexVerify {
             checkDataRange(dex, items, ::bad)
             checkIdTableOrder(dex, ::bad)
             checkClassDefOrdering(dex, ::bad)
+            checkReferenceIntegrity(dex, ::bad)
         } catch (e: Exception) {
             bad(0, "自检过程中抛出异常：${e.javaClass.simpleName}: ${e.message}")
         }
@@ -392,4 +394,147 @@ object DexVerify {
     private fun dexVersion(dex: ByteArray): Int = runCatching {
         String(dex, 4, 3, Charsets.US_ASCII).trim().toInt()
     }.getOrDefault(0)
+
+    // ────────────────────── 12：引用完整性 ──────────────────────
+
+    /**
+     * **每个绝对偏移都必须指向某个 item 的起点**。
+     *
+     * 这是 L2（`DexShift.replaceItem` 的偏移补丁）**最重要的护栏**：
+     * 补丁漏改一个字段的表现是「dexlib2 能读、其它 11 条检查全绿，
+     * 只有那个引用指到了半路」→ 真机上表现为「找不到类」或运行时跳飞。
+     *
+     * 判据：把 `map_list` 列的每一段都走一遍（[DexWalk.walk]），得到**每个 item 的起点集合**，
+     * 然后校验 [DexWalk.absoluteOffsetFields] 枚举出的每个字段都在对应段的起点集合里。
+     *
+     * ⚠️ 各字段「应该指向哪一段」照 dex 格式规范写死（不是猜）：
+     * - `string_ids[i]` → `string_data`
+     * - `proto_ids[i].parameters_off` → `type_list`
+     * - `class_defs[i].interfaces_off` → `type_list`
+     * - `class_defs[i].annotations_off` → `annotations_directory`
+     * - `class_defs[i].class_data_off` → `class_data`
+     * - `class_defs[i].static_values_off` → `encoded_array`
+     * - `code_item.debug_info_off` → `debug_info`
+     * - `annotation_set[i]` → `annotation`
+     * - `annotation_set_ref_list[i]` → `annotation_set`
+     * - `annotations_directory` 的 4 个偏移 → `annotation_set` / `annotation_set_ref_list`
+     * - `map_list[i].offset` → 该项 `type` 对应的段起点
+     *
+     * ⚠️ 允许「指向段内某个 item 的起点」但**不要求**该 item 被引用到
+     * （实测真实 dex 里有没被引用的 `string_data` 之类 —— 那是原包就有的）。
+     */
+    private fun checkReferenceIntegrity(dex: ByteArray, bad: (Int, String) -> Unit) {
+        val items = DexWalk.mapItems(dex)
+        val starts = HashMap<Int, HashSet<Int>>(items.size * 2)
+        val counts = HashMap<Int, Int>(items.size * 2)
+        items.forEach { it ->
+            counts[it.type] = it.count
+            if (it.count <= 0) return@forEach
+            val w = runCatching { DexWalk.walk(dex, it) }.getOrNull() ?: return@forEach
+            starts[it.type] = w.starts.toHashSet()
+        }
+
+        fun requireIn(type: Int, value: Long, what: String) {
+            val set = starts[type] ?: return          // 该段不存在 → 由别的检查项负责
+            if (value !in 0..Int.MAX_VALUE.toLong() || value.toInt() !in set) {
+                bad(12, "$what 指向 $value，但它不是段 type=0x${type.toString(16)} 的 item 起点" +
+                    "（该段 ${set.size} 个起点）—— 偏移补丁漏改 / 指向了半路")
+            }
+        }
+
+        val b = DexBuffer(dex)
+        val stringIdsOff = b.u32AsInt(DexFormat.H_STRING_IDS_OFF, "so")
+        repeat(b.u32AsInt(DexFormat.H_STRING_IDS_SIZE, "ss")) { i ->
+            requireIn(DexFormat.TYPE_STRING_DATA_ITEM, b.u32(stringIdsOff + i * 4), "string_ids[$i]")
+        }
+        val protoOff = b.u32AsInt(DexFormat.H_PROTO_IDS_OFF, "po")
+        repeat(b.u32AsInt(DexFormat.H_PROTO_IDS_SIZE, "ps")) { i ->
+            val v = b.u32(protoOff + i * 12 + 8)
+            if (v != 0L) requireIn(DexFormat.TYPE_TYPE_LIST, v, "proto_ids[$i].parameters_off")
+        }
+        val classDefsOff = b.u32AsInt(DexFormat.H_CLASS_DEFS_OFF, "co")
+        repeat(b.u32AsInt(DexFormat.H_CLASS_DEFS_SIZE, "cs")) { i ->
+            val s = classDefsOff + i * 32
+            b.u32(s + DexFormat.CD_INTERFACES_OFF).let {
+                if (it != 0L) requireIn(DexFormat.TYPE_TYPE_LIST, it, "class_defs[$i].interfaces_off")
+            }
+            b.u32(s + DexFormat.CD_ANNOTATIONS_OFF).let {
+                if (it != 0L) requireIn(DexFormat.TYPE_ANNOTATIONS_DIRECTORY_ITEM, it, "class_defs[$i].annotations_off")
+            }
+            b.u32(s + DexFormat.CD_CLASS_DATA_OFF).let {
+                if (it != 0L) requireIn(DexFormat.TYPE_CLASS_DATA_ITEM, it, "class_defs[$i].class_data_off")
+            }
+            b.u32(s + DexFormat.CD_STATIC_VALUES_OFF).let {
+                if (it != 0L) requireIn(DexFormat.TYPE_ENCODED_ARRAY_ITEM, it, "class_defs[$i].static_values_off")
+            }
+        }
+        items.forEach { item ->
+            when (item.type) {
+                DexFormat.TYPE_CODE_ITEM -> {
+                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    w.starts.forEach { s ->
+                        val v = b.u32(s + DexFormat.CI_DEBUG_INFO_OFF)
+                        if (v != 0L) requireIn(DexFormat.TYPE_DEBUG_INFO_ITEM, v, "code_item@$s.debug_info_off")
+                    }
+                }
+                DexFormat.TYPE_ANNOTATION_SET_ITEM -> {
+                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    w.starts.forEach { s ->
+                        val n = b.u32AsInt(s, "annotation_set size")
+                        repeat(n) { k ->
+                            requireIn(DexFormat.TYPE_ANNOTATION_ITEM, b.u32(s + 4 + k * 4), "annotation_set@$s[$k]")
+                        }
+                    }
+                }
+                DexFormat.TYPE_ANNOTATION_SET_REF_LIST -> {
+                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    w.starts.forEach { s ->
+                        val n = b.u32AsInt(s, "annotation_set_ref_list size")
+                        repeat(n) { k ->
+                            requireIn(
+                                DexFormat.TYPE_ANNOTATION_SET_ITEM,
+                                b.u32(s + 4 + k * 4), "annotation_set_ref_list@$s[$k]",
+                            )
+                        }
+                    }
+                }
+                DexFormat.TYPE_ANNOTATIONS_DIRECTORY_ITEM -> {
+                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    w.starts.forEach { s ->
+                        val ca = b.u32(s)
+                        if (ca != 0L) requireIn(DexFormat.TYPE_ANNOTATION_SET_ITEM, ca, "annotations_directory@$s.class_annotations_off")
+                        val fs = b.u32AsInt(s + 4, "fs")
+                        val ms = b.u32AsInt(s + 8, "ms")
+                        val ps = b.u32AsInt(s + 12, "ps")
+                        repeat(fs + ms) { k ->
+                            val v = b.u32(s + 16 + k * 8 + 4)
+                            if (v != 0L) requireIn(DexFormat.TYPE_ANNOTATION_SET_ITEM, v, "annotations_directory@$s.set[$k]")
+                        }
+                        repeat(ps) { k ->
+                            val v = b.u32(s + 16 + (fs + ms + k) * 8 + 4)
+                            if (v != 0L) requireIn(
+                                DexFormat.TYPE_ANNOTATION_SET_REF_LIST, v,
+                                "annotations_directory@$s.refList[$k]",
+                            )
+                        }
+                    }
+                }
+                DexFormat.TYPE_MAP_LIST -> {
+                    // map 里每项的 offset 必须是**它自己那个 type 的段起点**
+                    val inner = b.u32AsInt(item.offset, "map_list size")
+                    repeat(inner) { k ->
+                        val o = item.offset + 4 + k * DexFormat.MAP_ITEM_WIDTH
+                        val t = b.u16(o)
+                        val off = b.u32(o + 8)
+                        val set = starts[t]
+                        if (set != null && off.toInt() !in set) {
+                            bad(12, "map_list[$k]（type=0x${t.toString(16)}）的 offset=$off " +
+                                "不是该段的 item 起点（${set.size} 个起点）")
+                        }
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
 }

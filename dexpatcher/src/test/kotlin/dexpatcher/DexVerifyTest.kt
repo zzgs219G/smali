@@ -239,6 +239,52 @@ class DexVerifyTest {
         assertTrue("真实 dex 不该有 #11 报错：${r.problems.filter { it.startsWith("检查#11") }}", r.clean)
     }
 
+    @Test
+    fun `string_ids 指向半路要报出检查 12（引用完整性）`() {
+        val dex = loadSampleDex()
+        // 把 string_ids[0] 的偏移 +1（指向 string_data 的**半路**）
+        val b = DexBuffer(dex)
+        val off = b.u32AsInt(DexFormat.H_STRING_IDS_OFF, "so")
+        val bad = dex.copyOf()
+        val v = b.u32(off)
+        val nv = v + 1
+        bad[off] = (nv and 0xFF).toByte()
+        bad[off + 1] = ((nv ushr 8) and 0xFF).toByte()
+        bad[off + 2] = ((nv ushr 16) and 0xFF).toByte()
+        bad[off + 3] = ((nv ushr 24) and 0xFF).toByte()
+        refixChecksums(bad)
+        val r = DexVerify.check(bad)
+        assertTrue("应报引用完整性：${r.problems.take(3)}", r.problems.any { it.startsWith("检查#12") })
+    }
+
+    @Test
+    fun `code_item 的 debug_info_off 指向半路要报出检查 12`() {
+        val dex = SynthDex.host(debug = true)
+        val co = SynthDex.codeOff(dex, "Lt/Host;", "run")
+        val dbg = DexBuffer(dex).u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "dbg")
+        org.junit.Assume.assumeTrue("夹具前提：run 应带 debug_info", dbg != 0)
+        val bad = dex.copyOf()
+        val nv = dbg + 1
+        val at = co + DexFormat.CI_DEBUG_INFO_OFF
+        bad[at] = (nv and 0xFF).toByte()
+        bad[at + 1] = ((nv ushr 8) and 0xFF).toByte()
+        bad[at + 2] = ((nv ushr 16) and 0xFF).toByte()
+        bad[at + 3] = ((nv ushr 24) and 0xFF).toByte()
+        refixChecksums(bad)
+        val r = DexVerify.check(bad)
+        assertTrue("应报引用完整性：${r.problems.take(3)}", r.problems.any { it.startsWith("检查#12") })
+    }
+
+    @Test
+    fun `真实 dex 上不动也不该误报引用完整性`() {
+        val dex = loadSampleDex()
+        val r = DexVerify.check(dex)
+        assertEquals(
+            "真实 dex 不该有 #12 报错：${r.problems.filter { it.startsWith("检查#12") }.take(3)}",
+            emptyList<String>(), r.problems,
+        )
+    }
+
     /** 重算 checksum/signature（改完结构后，只让待测的那条判据报错）。 */
     private fun refixChecksums(dex: ByteArray) {
         val sha1 = java.security.MessageDigest.getInstance("SHA-1")
