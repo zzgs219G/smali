@@ -1,0 +1,395 @@
+package dexpatcher
+
+import java.security.MessageDigest
+import java.util.zip.Adler32
+
+/**
+ * 产物的**结构自检** —— 把 ART 校验器（`dex_file_verifier.cc`）会查的项
+ * 在这里逐条执行，**在交出去之前**自己先发现结构错误。
+ *
+ * ## 为什么这层必须有（2026-12-24 加）
+ *
+ * 本工程踩过的每一次「自检全绿但真机炸」都是同一类原因：
+ * dex 结构合法、dexlib2 能读，**只有 ART 拒收**。已知实例：
+ * - `map_list` 的 `code_item` 计数比实际少 1（`MapCountConsistencyTest` 补的）
+ * - `map_list` 项 `offset` 没有严格递增（ART `CheckMap`）
+ * - 段间非零填充（ART `CheckPadding`）
+ * - `debug_info` 段里出现孤儿项 → ART 顺序遍历时整体错位
+ *
+ * 逐条判据都按 ART 的实现（不是凭印象），并注明「dexlib2 查不出来」的那几条。
+ *
+ * ## 它查什么（11 条）
+ *
+ * | # | 检查 | dexlib2 能查？ |
+ * |---|---|---|
+ * | 1 | `signature`(SHA-1) 与 `checksum`(Adler32) 与内容一致 | ❌ |
+ * | 2 | `file_size` == 实际字节数 | ❌ |
+ * | 3 | `header_size`/`endian_tag` 合法 | 部分 |
+ * | 4 | 六张 id 表按规范排序（string/type/proto/field/method + class_def 的两条约束） | 部分 |
+ * | 5 | `map_list` 项的 `offset` **严格递增** + 段起点与 header 一致 | ❌ |
+ * | 6 | 段内能**顺序走完** count 个 item，且走完后按下一段对齐正好落在下一段起点 | ❌ |
+ * | 7 | 段间填充**全零**且小于对齐量（ART `CheckPadding`） | ❌ |
+ * | 8 | 各段起点满足对齐要求（1 字节 / 4 字节） | 部分 |
+ * | 9 | `data_off`/`data_size` 覆盖所有 data 段 | ❌ |
+ * | 10 | `map_list` 是文件最后一项 | ❌ |
+ * | 11 | `class_def` 的父类/接口必须先于实现（`CheckClassDefOrdering`） | ❌ |
+ *
+ * ⚠️ **不是全量校验器**：它**不**验证字节码语义（寄存器类型、`outs_size` 是否够、
+ * 分支目标是否落在指令边界）。那些是 ART verifier 的活，只能在真机上确认
+ * —— 见 `AGENTS.md` §2（**静态全绿 ≠ ART 接受**）。
+ */
+object DexVerify {
+
+    /** 自检结论。[clean] = true 时 [problems] 为空。 */
+    data class Result(val clean: Boolean, val problems: List<String>) {
+        override fun toString(): String =
+            if (clean) "DexVerify.Ok" else "DexVerify.Failed(${problems.size} 条)：${problems.take(5)}"
+    }
+
+    /** 一条问题。[check] 是判据编号（1..11），便于日志定位。 */
+    private class Problem(val check: Int, val message: String)
+
+    /** 对 [dex] 做全部 11 条结构检查。**不抛异常**（失败即 `clean = false`）。 */
+    fun check(dex: ByteArray): Result {
+        val problems = ArrayList<Problem>()
+        fun bad(check: Int, msg: String) {
+            if (problems.size < 200) problems += Problem(check, msg)
+        }
+        try {
+            checkHeaderAndHashes(dex, ::bad)
+            val items = runCatching { DexWalk.mapItems(dex).sortedBy { it.offset } }
+                .getOrElse {
+                    bad(5, "map_list 读不出来：${it.message}")
+                    return finish(problems)
+                }
+            checkMapOrder(dex, items, ::bad)
+            checkSectionWalking(dex, items, ::bad)
+            checkAlignmentsAndPadding(dex, items, ::bad)
+            checkDataRange(dex, items, ::bad)
+            checkIdTableOrder(dex, ::bad)
+            checkClassDefOrdering(dex, ::bad)
+        } catch (e: Exception) {
+            bad(0, "自检过程中抛出异常：${e.javaClass.simpleName}: ${e.message}")
+        }
+        return finish(problems)
+    }
+
+    /** 自检不通过就抛 `IllegalStateException`（写路径收尾时用，避免带着坏产物返回）。 */
+    fun require(dex: ByteArray, what: String = "产物") {
+        val r = check(dex)
+        check(r.clean) { "$what 结构自检失败：\n" + r.problems.joinToString("\n") { "  · $it" } }
+    }
+
+    private fun finish(problems: List<Problem>): Result =
+        Result(problems.isEmpty(), problems.map { "检查#${it.check}：${it.message}" })
+
+    // ────────────────────── 1–3：header 与校验和 ──────────────────────
+
+    private fun checkHeaderAndHashes(dex: ByteArray, bad: (Int, String) -> Unit) {
+        if (dex.size < DexFormat.HEADER_SIZE) {
+            bad(2, "文件只有 ${dex.size} 字节，不足 dex header(0x70)")
+            return
+        }
+        val b = DexBuffer(dex)
+        if (!dex.copyOfRange(0, 4).contentEquals(DexFormat.MAGIC_PREFIX)) {
+            bad(3, "魔数不是 dex\\n")
+        }
+        if (b.u32(DexFormat.H_HEADER_SIZE) != DexFormat.HEADER_SIZE.toLong()) {
+            bad(3, "header_size=${b.u32(DexFormat.H_HEADER_SIZE)}，应为 0x70")
+        }
+        if (b.u32(DexFormat.H_ENDIAN_TAG) != 0x12345678L) {
+            bad(3, "endian_tag=0x${b.u32(DexFormat.H_ENDIAN_TAG).toString(16)}，应为 0x12345678")
+        }
+        val fileSize = b.u32(DexFormat.H_FILE_SIZE)
+        if (fileSize != dex.size.toLong()) {
+            bad(2, "header.file_size=$fileSize 与实际 ${dex.size} 不符")
+        }
+        // signature：SHA-1 覆盖 0x20..end，存于 0x0C..0x20
+        val sha1 = MessageDigest.getInstance("SHA-1").apply { update(dex, 0x20, dex.size - 0x20) }.digest()
+        if (!sha1.contentEquals(dex.copyOfRange(0x0C, 0x20))) {
+            bad(1, "SHA-1 signature 与内容不符（0x0C..0x20）")
+        }
+        // checksum：Adler32 覆盖 0x0C..end，存于 0x08..0x0C
+        val adler = Adler32().apply { update(dex, 0x0C, dex.size - 0x0C) }.value
+        if (adler != b.u32(0x08)) {
+            bad(1, "Adler32 checksum=${b.u32(0x08)} 与内容算出的一致值 $adler 不符")
+        }
+    }
+
+    // ────────────────────── 5：map 顺序与 header 一致 ──────────────────────
+
+    private fun checkMapOrder(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+        val b = DexBuffer(dex)
+        var prev = -1L
+        items.forEach { it ->
+            if (it.offset.toLong() <= prev) {
+                bad(5, "map 项 type=0x${it.type.toString(16)} 的 offset=${it.offset} 未严格递增" +
+                    "（前一项 $prev）→ ART CheckMap 会拒收")
+            }
+            prev = it.offset.toLong()
+        }
+        // header 里的 6 张 id 表 + map_list 必须与 map 里对应的项一致
+        val want = mapOf(
+            DexFormat.TYPE_STRING_ID_ITEM to DexFormat.H_STRING_IDS_OFF,
+            DexFormat.TYPE_TYPE_ID_ITEM to DexFormat.H_TYPE_IDS_OFF,
+            DexFormat.TYPE_PROTO_ID_ITEM to DexFormat.H_PROTO_IDS_OFF,
+            DexFormat.TYPE_FIELD_ID_ITEM to DexFormat.H_FIELD_IDS_OFF,
+            DexFormat.TYPE_METHOD_ID_ITEM to DexFormat.H_METHOD_IDS_OFF,
+            DexFormat.TYPE_CLASS_DEF_ITEM to DexFormat.H_CLASS_DEFS_OFF,
+        )
+        want.forEach { (type, field) ->
+            val m = items.firstOrNull { it.type == type } ?: return@forEach
+            val h = b.u32AsInt(field, "header 段偏移")
+            if (m.offset != h) bad(5, "header 的 0x${field.toString(16)}=$h 与 map 里 type=0x${type.toString(16)} 的 offset=${m.offset} 不一致")
+        }
+        val mapOff = b.u32AsInt(DexFormat.H_MAP_OFF, "map_off")
+        val self = items.firstOrNull { it.type == DexFormat.TYPE_MAP_LIST }
+            ?: run { bad(5, "map_list 里没有 type=0x1000 自己那一项"); return }
+        if (self.offset != mapOff) bad(5, "header.map_off=$mapOff 与 map 项的 offset=${self.offset} 不一致")
+    }
+
+    // ────────────────────── 6：段内能顺序走完（且不与下一段重叠）──────────────────────
+
+    /**
+     * 照 ART `CheckIntraSection`：从段的 `offset` 顺序解析 `count` 个 item，
+     * 走完之后的游标 `ptr_` 必须 **≤ 下一段的 offset**；否则 ART 报
+     * `Section overlap or out-of-order map`。
+     *
+     * ⚠️⚠️ **不要求「走完后按下一段对齐正好落在下一段起点」** ——
+     * ART 的 `CheckPadding` 只检查「游标到下一段起点之间的字节全是 0」，
+     * 不要求填充量最小。实测：dexlib2 写出的合成 dex 里 `string_data` 段走到 287、
+     * 下一段从 288 开始（多 1 字节零填充），真实样本里 `debug_info` 段走到
+     * 0x5d5c3e、下一段从 0x5d5c40 开始（多 2 字节）—— 两者都合法。
+     * 第一版按「必须正好对齐」写 → 对所有真实 dex 误报。
+     */
+    private fun checkSectionWalking(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+        val mapOff = DexBuffer(dex).u32AsInt(DexFormat.H_MAP_OFF, "map_off")
+        items.forEachIndexed { i, item ->
+            if (item.type == DexFormat.TYPE_MAP_LIST || item.type == DexFormat.TYPE_HEADER_ITEM) return@forEachIndexed
+            if (item.count <= 0) return@forEachIndexed
+            val walked = runCatching { DexWalk.walk(dex, item) }.getOrElse {
+                bad(6, "段 type=0x${item.type.toString(16)}（${item.count} 项 @${item.offset}）走不完：" +
+                    "${it.message}")
+                return@forEachIndexed
+            }
+            val nextStart = items.getOrNull(i + 1)?.offset ?: mapOff
+            if (walked.end > nextStart) {
+                bad(6, "段 type=0x${item.type.toString(16)} 走完到 ${walked.end}，**超过**下一段起点" +
+                    " $nextStart（多 ${walked.end - nextStart} 字节）—— " +
+                    "ART 报 Section overlap or out-of-order map")
+            }
+        }
+    }
+
+    // ────────────────────── 7–8：对齐与零填充 ──────────────────────
+
+    private fun checkAlignmentsAndPadding(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+        val mapOff = DexBuffer(dex).u32AsInt(DexFormat.H_MAP_OFF, "map_off")
+        items.forEachIndexed { i, item ->
+            val al = DexSectionLayout.alignmentOf(item.type)
+            if (item.offset % al != 0) {
+                bad(8, "段 type=0x${item.type.toString(16)} 的起点 ${item.offset} 未按 $al 字节对齐")
+            }
+            if (item.type == DexFormat.TYPE_MAP_LIST) return@forEachIndexed
+            val walked = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEachIndexed
+            val next = items.getOrNull(i + 1)
+            val nextStart = next?.offset ?: mapOff
+            // 段尾到下一段起点之间的字节只能全是 0
+            for (p in walked.end until minOf(nextStart, dex.size)) {
+                if (dex[p].toInt() != 0) {
+                    bad(7, "段 type=0x${item.type.toString(16)} 尾部到下一段之间有非零填充" +
+                        "（@$p = 0x${(dex[p].toInt() and 0xFF).toString(16)}，共 ${nextStart - walked.end} 字节）" +
+                        "→ ART 的 CheckPadding 会报 Non-zero padding")
+                    break
+                }
+            }
+        }
+    }
+
+    // ────────────────────── 9–10：data 区与 map_list 位置 ──────────────────────
+
+    private fun checkDataRange(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+        val b = DexBuffer(dex)
+        val dataOff = b.u32AsInt(DexFormat.H_DATA_OFF, "data_off")
+        val dataSize = b.u32AsInt(DexFormat.H_DATA_SIZE, "data_size")
+        val dataEnd = dataOff.toLong() + dataSize
+        items.forEach { it ->
+            if (!DexSectionLayout.isDataSection(it.type)) return@forEach
+            if (it.offset < dataOff || it.offset.toLong() >= dataEnd) {
+                bad(9, "data 段 type=0x${it.type.toString(16)} 的起点 ${it.offset} 不在" +
+                    " [data_off=$dataOff, data_off+data_size=$dataEnd) 内 → ART CheckIntraDataSection 拒收")
+            }
+        }
+        // map_list 必须是文件最后一项（ART 用它算有效长度）
+        val mapOff = b.u32AsInt(DexFormat.H_MAP_OFF, "map_off")
+        val cnt = b.u32AsInt(mapOff, "map_count")
+        val mapEnd = mapOff + 4 + cnt * DexFormat.MAP_ITEM_WIDTH
+        if (mapEnd != dex.size) {
+            bad(10, "map_list 结束于 $mapEnd，但文件有 ${dex.size} 字节" +
+                "（差 ${dex.size - mapEnd}）—— map_list 必须是文件最后一项")
+        }
+    }
+
+    // ────────────────────── 4：六张 id 表的排序 ──────────────────────
+
+    private fun checkIdTableOrder(dex: ByteArray, bad: (Int, String) -> Unit) {
+        val b = DexBuffer(dex)
+        val stringSize = b.u32AsInt(DexFormat.H_STRING_IDS_SIZE, "ss")
+        val stringOff = b.u32AsInt(DexFormat.H_STRING_IDS_OFF, "so")
+
+        fun stringAt(idx: Int): String? = runCatching {
+            val sd = b.u32AsInt(stringOff + idx * 4, "sd")
+            Mutf8Codec.readOne(dex, sd).first
+        }.getOrNull()
+
+        // ① string_ids 按 UTF-16 码元递增（Kotlin String 的 compareTo 正好按码元比）
+        var prev: String? = null
+        for (i in 0 until stringSize) {
+            val s = stringAt(i)
+            if (s == null) {
+                bad(4, "string_ids[$i] 读不出来（string_data 偏移非法或 MUTF-8 解码失败）")
+                continue
+            }
+            val p = prev
+            if (p != null && p >= s) {
+                bad(4, "string_ids 未按 UTF-16 码元递增：第 ${i - 1} 项 \"${p.take(40)}\" >= " +
+                    "第 $i 项 \"${s.take(40)}\"")
+                break
+            }
+            prev = s
+        }
+
+        val typeSize = b.u32AsInt(DexFormat.H_TYPE_IDS_SIZE, "ts")
+        val typeOff = b.u32AsInt(DexFormat.H_TYPE_IDS_OFF, "to")
+        var prevT = -1
+        for (i in 0 until typeSize) {
+            val d = b.u32AsInt(typeOff + i * 4, "desc")
+            if (d <= prevT) {
+                bad(4, "type_ids 的 descriptor_idx 未递增：第 $i 项 $d <= 前一项 $prevT")
+                break
+            }
+            prevT = d
+        }
+
+        val fieldSize = b.u32AsInt(DexFormat.H_FIELD_IDS_SIZE, "fs")
+        val fieldOff = b.u32AsInt(DexFormat.H_FIELD_IDS_OFF, "fo")
+        var prevF: Triple<Int, Int, Int>? = null
+        for (i in 0 until fieldSize) {
+            val o = fieldOff + i * 8
+            val k = Triple(b.u16(o), b.u32AsInt(o + 4, "name"), b.u16(o + 2))
+            if (prevF != null && compareValues(prevF, k) >= 0) {
+                bad(4, "field_ids 未按 (class_idx, name_idx, type_idx) 递增：第 $i 项 $k <= 前一项 $prevF")
+                break
+            }
+            prevF = k
+        }
+
+        val methodSize = b.u32AsInt(DexFormat.H_METHOD_IDS_SIZE, "ms")
+        val methodOff = b.u32AsInt(DexFormat.H_METHOD_IDS_OFF, "mo")
+        var prevM: Triple<Int, Int, Int>? = null
+        for (i in 0 until methodSize) {
+            val o = methodOff + i * 8
+            val k = Triple(b.u16(o), b.u32AsInt(o + 4, "name"), b.u16(o + 2))
+            if (prevM != null && compareValues(prevM, k) >= 0) {
+                bad(4, "method_ids 未按 (class_idx, name_idx, proto_idx) 递增：第 $i 项 $k <= 前一项 $prevM")
+                break
+            }
+            prevM = k
+        }
+    }
+
+    /** `Triple` 的字典序比较（`compareValues` 对 Triple 不保证语义，自己写）。 */
+    private fun compareValues(a: Triple<Int, Int, Int>, b: Triple<Int, Int, Int>): Int {
+        if (a.first != b.first) return a.first - b.first
+        if (a.second != b.second) return a.second - b.second
+        return a.third - b.third
+    }
+
+    // ────────────────────── 11：class_def 的先后（ART `CheckInterClassDefItem`）──────────────────────
+
+    /**
+     * 照抄 ART 的 `CheckInterClassDefItem`（`libdexfile/dex/dex_file_verifier.cc`）：
+     *
+     * ① **同 type 的 class_def 不能重复**（`Redefinition of class with type idx`）
+     * ② `superclass_idx != class_idx`（`Class with same type idx as its superclass`）
+     * ③ 接口里不能有自己的 type（`... as implemented interface`）
+     * ④ **父类与接口的 `class_def` 必须排在实现类之前**（`Invalid class definition ordering`）
+     *    —— ⚠️ 只在 dex 版本 **≥ 037** 时检查
+     *    （`DexFile::kClassDefinitionOrderEnforcedVersion = 37`）
+     *
+     * ⚠️⚠️ **ART 不要求 `class_defs` 的 `class_idx` 升序** —— 实测样本（dex 038，
+     * 6933 个类）里 `class_idx` 有 **480 处不升序**，仍然是合法 dex
+     * （`androidx` / `android.support` 那几对混排）。
+     * `PoolInjector` 的注释里写「class_idx 升序（ART 的 CheckIntraClassDefItem 逐项校验）」
+     * 是**错的**（2026-12-24 按 ART 源码核对过）。这里**不**查升序，
+     * 只查上面 4 条 —— 否则会对合法 dex 误报。
+     */
+    private fun checkClassDefOrdering(dex: ByteArray, bad: (Int, String) -> Unit) {
+        val b = DexBuffer(dex)
+        val typeOff = b.u32AsInt(DexFormat.H_TYPE_IDS_OFF, "to")
+        val stringOff = b.u32AsInt(DexFormat.H_STRING_IDS_OFF, "so")
+        val size = b.u32AsInt(DexFormat.H_CLASS_DEFS_SIZE, "cs")
+        val off = b.u32AsInt(DexFormat.H_CLASS_DEFS_OFF, "co")
+        // 版本门槛：ART 只在 ≥ 037 时查「父类/接口必须先出现」
+        val version = dexVersion(dex)
+        val enforceOrder = version >= 37
+
+        fun typeName(typeIdx: Int): String? = runCatching {
+            val descIdx = b.u32AsInt(typeOff + typeIdx * 4, "desc")
+            val sd = b.u32AsInt(stringOff + descIdx * 4, "sd")
+            Mutf8Codec.readOne(dex, sd).first
+        }.getOrNull()
+
+        val position = HashMap<Int, Int>(size * 2)
+        for (i in 0 until size) {
+            val ci = b.u32AsInt(off + i * 32, "ci")
+            if (position.containsKey(ci)) {
+                bad(11, "class_def[$i] 的 class_idx=$ci 与第 ${position[ci]} 项重复" +
+                    " → ART 报 Redefinition of class with type idx")
+                continue
+            }
+            position[ci] = i
+        }
+        for (i in 0 until size) {
+            val item = off + i * 32
+            val ci = b.u32AsInt(item, "ci")
+            val supRaw = b.u32(item + DexFormat.CD_SUPERCLASS_IDX)
+            if (supRaw != DexFormat.NO_INDEX) {
+                val sup = supRaw.toInt()
+                if (sup == ci) {
+                    bad(11, "class_def[$i](${typeName(ci)}) 的 superclass_idx 等于自己的 class_idx")
+                } else if (enforceOrder) {
+                    val at = position[sup]
+                    if (at != null && at > i) {
+                        bad(11, "class_def[$i](${typeName(ci)}) 的父类(${typeName(sup)}) 排在它**后面**" +
+                            "（第 $at 项）→ ART 报 Invalid class definition ordering")
+                    }
+                }
+            }
+            val ifOff = b.u32AsInt(item + DexFormat.CD_INTERFACES_OFF, "ifaces")
+            if (ifOff != 0) {
+                val n = b.u32AsInt(ifOff, "ifaces_n")
+                for (k in 0 until n) {
+                    val t = b.u16(ifOff + 4 + k * 2)
+                    if (t == ci) {
+                        bad(11, "class_def[$i](${typeName(ci)}) 的接口列表里有自己的 type_idx")
+                        break
+                    }
+                    if (enforceOrder) {
+                        val at = position[t]
+                        if (at != null && at > i) {
+                            bad(11, "class_def[$i](${typeName(ci)}) 的接口(${typeName(t)}) 排在它**后面**" +
+                                "（第 $at 项）→ ART 报 Invalid class definition ordering")
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** dex 格式版本（魔数 `dex\n035\0` → 35）。读不出来返回 0。 */
+    private fun dexVersion(dex: ByteArray): Int = runCatching {
+        String(dex, 4, 3, Charsets.US_ASCII).trim().toInt()
+    }.getOrDefault(0)
+}

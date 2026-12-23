@@ -15,7 +15,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 ```
 <smali fork>/
 ├── dexlib2/ dexlib2…       ← 上游模块（一行不改）
-├── dexpatcher/            ← 本目录（我们的 28 个 .kt + 本文档）
+├── dexpatcher/            ← 本目录（我们的 32 个 .kt + 本文档）
 │   ├── src/main/kotlin/dexpatcher/    ← 原来的 src/main/kotlin
 │   ├── src/test/kotlin/dexpatcher/
 │   ├── version.env                    ← 原来是 local-build/version.env
@@ -30,7 +30,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
   根 `build.gradle` 的 group/artifact 改写与关掉 signing）。
 - 上游更新：`git fetch upstream && git merge upstream/main`。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.0` + （传递依赖）
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.4`（当前）+ （传递依赖）
   `com.zzgs219.smali:dexlib2:3.0.10`。
 
 ---
@@ -40,7 +40,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 | # | 铁律 | 违反的代价 |
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 152 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 177 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -99,7 +99,7 @@ java -cp "/tmp/dp-classes:/tmp/dp-test-classes:$STD:$DEXLIB:$JUNIT:$HAM" \
 > 缺 `kotlin-reflect` 会抛 `NoSuchMethod`。上面 4 个 `$KC:$STD:$REF:$COR:$ANN` 缺一不可。
 > `jansi` 的 `UnsatisfiedLinkError` 噪音可忽略（不影响编译）。
 
-**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **152 条** / skipped=0）：
+**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **177 条** / skipped=0）：
 
 ```bash
 cd <smali fork 根>
@@ -125,7 +125,7 @@ public void testAssumptionFailure(Failure f) { skipped++; }
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
 `java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
-把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **152 条全跑、skipped=0**（实测）
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **177 条全跑、skipped=0**（实测）
 —— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）
@@ -202,6 +202,11 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | **`Idempotency.isAlreadyInjected`**（0.2.2 新） | 「方法开头是不是已经是我们那条 invoke」（幂等判定） | jian_box（想删它的 InjectIdempotency） |
 | **`FastInjector.setBodyToString`**（0.2.2 新） | 方法体 → `const-string v0, <串>` + `return-object v0` | jian_box（想删 PayloadBaker 的 dex 那半） |
 | **`DexPatcher.superclassOf`**（0.2.1 新） | 取类的父类描述符（「新建方法要不要补 invoke-super」用） | `FastInjector.createMethod` 内部用 |
+| **`DexEdit.prependInsns`**（0.2.4 新） | **L2 段内 memmove**：往方法开头插指令（**不动池**，比 L3 快 6 倍）。`FastInjector.tryInject` 会先试它 | `FastInjector.tryInject` 内部用 |
+| **`DexVerify.check`**（0.2.4 新） | ART 的 **11 条**结构判据自检（`check()` 不抛异常 / `require()` 抛） | L2 每次产物都会自检；CI 也可单独调 |
+| **`DexWalk`**（0.2.4 新，internal） | 按 `map_list` 走每段 + **枚举全部绝对偏移字段** | `DexShift` / `DexVerify` 用 |
+| **`DexShift`**（0.2.4 新，internal） | `replaceItem`（插入字节 + 全量偏移补丁）/ `insertGap`（对齐补偿）/ `fixChecksums` | `DexEdit` 用 |
+| **`DexPoolLookup`**（0.2.4 新，internal） | 「这个引用在池里吗？下标多少？」（`methodIdx` / `stringIdx`） | L2 的前提判据 |
 
 ✅ **0.1.9 起 `DexClassBuilder` 支持 tries**（`Method.tries: List<TryBlock>`）。
 默认路径**仍然**把注入类写进 `classesN+1`（这是标准做法）；合进大 dex 是
@@ -232,12 +237,17 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | `handler_off` 基准 | 相对 **`encoded_catch_handler_list` 起点**（含那个 uleb128 计数），不是相对第一个 handler。写错 → jadx 报 `Catch handler not found by byte offset: 6` |
 | `data class` 加字段 | 会换掉 Java 侧的构造器签名 → 消费方 `NoSuchMethodError`。必须 `@JvmOverloads`（0.1.9 的 `Method.tries` 就是这么处理的） |
 | `-s` 模式没有 `--no-debug-info` | `apktool d -r -s` 不反汇编 → 不解 dex → `--no-debug-info` 没机会做。实测样本仍有 887 个 debug_info |
+| **段间填充不要求「正好对齐」** | ART 的 `CheckPadding` 只查「到下一段起点之间**全是 0**」，**不要求填充量最小**。实测：dexlib2 合成 dex 的 `string_data` 走到 287、下一段从 288（多 1 字节）；真实样本的 `debug_info` 走到 0x5d5c3e、下一段从 0x5d5c40（多 2 字节）—— 都合法。`DexVerify` 第一版按「必须正好落在下一段起点」写 → **对真实 dex 全量误报** |
+| **ART 不查 `class_defs` 的 `class_idx` 升序** | 按 `dex_file_verifier.cc` 的 `CheckInterClassDefItem` 核过：实测样本（dex 038 / 6933 类）里 `class_idx` 有 **480 处不升序**（`androidx` 与 `android.support` 混排）却合法。ART 查的是：同 type 不重复、`superclass_idx != class_idx`、接口不含自己、**父类/接口必须先出现**（只在 **dex ≥ 037** 时查）。`PoolInjector` 注释里那句「class_idx 升序（ART 的 CheckIntraClassDefItem 逐项校验）」**是错的** |
+| **`debug_info` 是 1 字节对齐的段** | 往里插字节后，段内后面的 item 与段外后面 4 字节对齐的段**全都错位**；而 1 字节对齐段里**不许塞填充**（ART 按「起点+项数」紧密遍历）→ 只能在**段尾**补零凑 4 的倍数（`DexShift.insertGap`） |
+| **`readMutf8` 曾按字节当 char 拼** | 0.2.4 修。多字节 MUTF-8 会解成乱码 → 非 ASCII 方法名永远匹配不上（`codeHeader` 返回 null → 报「找不到方法」）。实测样本有 `...->l֡(ILandroid/os/Bundle;)V`。**读字符串一律用 `Mutf8Codec.readOne`** |
+| **L2 的前置条件** | ① 要调的方法**已在池里**（L2 不动池）② `tries_size == 0` ③ 平移量不让 `code_off` 的 uleb128 变长 ④ 非 `replaceBody`。任一不满足 → `NotApplicable` → 回落 L3，**原因必须写进 note**（不许静默降级） |
 
 ---
 
 ## 3. 代码结构约束
 
-- **单层包 `dexpatcher`**（不嵌 `com.xixin.*`）。28 个 main 文件平铺。
+- **单层包 `dexpatcher`**（不嵌 `com.xixin.*`）。32 个 main 文件平铺。
 - **无 `import android.*`**（0 处）。这是 `java-library` 而非 `android-library` 的前提。
 - 依赖：`api(project(":dexlib2"))`（**同仓源码，只用于读**）+ kotlin-stdlib。
   发布后的 pom 会写成 `com.zzgs219.smali:dexlib2:3.0.10`。

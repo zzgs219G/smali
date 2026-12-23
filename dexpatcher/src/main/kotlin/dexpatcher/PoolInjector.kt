@@ -2807,7 +2807,7 @@ internal object PoolInjector {
      * **保守策略**：把 `op` 的三块寄存器字段都算上（宁可多算），
      * 因为 registers_size 偏大只是多占几个槽，偏小才被拒。
      */
-    private fun highestRegisterUsed(insns: ShortArray): Int {
+    internal fun highestRegisterUsed(insns: ShortArray): Int {
         var max = -1
         var i = 0
         while (i < insns.size) {

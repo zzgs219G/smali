@@ -494,24 +494,17 @@ object DexPatcher {
     /**
      * 读 dex 的 MUTF-8 字符串。
      *
-     * 格式：`uleb128 utf16_length` + 若干字节 + `0x00`。
-     * 注意**不能用** [readUleb128] 的长度去做字符串切片——长度是 UTF-16 码元数，
-     * 不是字节数（中文/emoji 会不等）。这里只用于类型描述符（纯 ASCII），
-     * 所以按字节读到 `\0` 即可，且仍在实现上处理了长度前缀的消耗。
+     * ⚠️ **必须按 MUTF-8 解码**（[Mutf8Codec.readOne]），不能把字节当 char 拼：
+     * 多字节序列（中文 / emoji / 代理对）会被解成乱码，于是
+     * `locateMethod` 里「方法名相等」的判据对**非 ASCII 方法名永远不成立**
+     * → `codeHeader` 返回 null → 上层报「找不到方法」。
+     *
+     * 实测（2026-12-24）：真实样本里有方法叫
+     * `Landroid/support/v4/media/MediaBrowserCompat$CustomActionResultReceiver;->l֡(ILandroid/os/Bundle;)V`
+     * （名字含 U+05E1），旧实现读成 `lÖ` → L2 定位失败。
      */
-    private fun readMutf8(src: DexBuffer, offset: Int): String {
-        val data = src.raw()
-        val (_, headerLen) = Leb128.readUleb128(data, offset)
-        var p = offset + headerLen
-        val sb = StringBuilder()
-        while (p < data.size) {
-            val b = data[p].toInt() and 0xFF
-            if (b == 0) break
-            sb.append(b.toChar())
-            p++
-        }
-        return sb.toString()
-    }
+    private fun readMutf8(src: DexBuffer, offset: Int): String =
+        Mutf8Codec.readOne(src.raw(), offset).first
 
     private data class MethodHit(
         val isDirect: Boolean,

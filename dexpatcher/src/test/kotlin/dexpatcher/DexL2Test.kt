@@ -1,0 +1,204 @@
+package dexpatcher
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.zip.ZipFile
+
+/**
+ * **L2（段内 memmove）** 的测试 —— `DexEdit.prependInsns`。
+ *
+ * 判据（照架构文档 §3.3 的验收标准）：
+ * 1. 产物通过 [DexVerify]（结构；ART 的那几条）
+ * 2. dexlib2 读回来：目标方法的指令 == prefix + 原指令，**别的方法一字不动**
+ * 3. 所有偏移真的跟着改了（`code_off` / `debug_info_off` / `string_data_off` / map / header）
+ * 4. 原有 pool 下标没变（不动池）
+ */
+class DexL2Test {
+
+    /** 造一条「比原指令长」的前缀：`invoke-static {p0}` 调已存在的 helper（3 字） ×2 = 6 字。 */
+    private fun prefix(dex: ByteArray, owner: String, name: String, sig: List<String>, ret: String): ShortArray {
+        val idx = DexPoolLookup.methodIdx(dex, owner, name, sig, ret)
+        assertTrue("夹具前提：$owner->$name 应在 method_ids 里", idx != null)
+        val call = SmaliCallParser.parseAll("invoke-static {v0}, $owner->$name(${sig.joinToString("")})$ret").first[0]
+        val enc = InstructionEncoder.encode(call, InstructionEncoder.PLACEHOLDER, 4, 1)
+        assertTrue("编码应成功：$enc", enc is InstructionEncoder.Result.Ok)
+        val insns = (enc as InstructionEncoder.Result.Ok).insns
+        val arr = ShortArray(insns.size)
+        for (i in insns.indices) arr[i] = insns[i]
+        arr[(enc as InstructionEncoder.Result.Ok).methodIdxWord] = idx!!.toShort()
+        return arr
+    }
+
+    @Test
+    fun `L2 变长插入：结构自检通过、指令正确、别的方法不动`() {
+        val dex = SynthDex.host()
+        val pre = prefix(dex, "Lt/Host;", "helper", emptyList(), "V")
+        // 原 run() = [invoke-static helper, return-void] = 3 + 1 = 4 字；prefix 也是 3 字
+        // 要变长：用两条 prefix（6 字）
+        val two = pre + pre
+        val before = SynthDex.insns(dex, "Lt/Host;", "run").map { it.opcode.name }
+        val helperBefore = SynthDex.insns(dex, "Lt/Host;", "helper").map { it.opcode.name }
+
+        val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", two)
+        assertTrue("L2 应成功，实际 $r", r is DexEdit.Result.Ok)
+        val ok = r as DexEdit.Result.Ok
+        assertEquals("级别应是 L2", "L2", ok.level)
+        assertTrue("文件应变大", ok.dex.size > dex.size)
+
+        // ① 结构自检
+        val v = DexVerify.check(ok.dex)
+        assertEquals("L2 产物结构自检不该报问题：$v", emptyList<String>(), v.problems)
+
+        // ② 指令：prefix + 原指令
+        val after = SynthDex.insns(ok.dex, "Lt/Host;", "run").map { it.opcode.name }
+        assertEquals(
+            listOf("invoke-static", "invoke-static") + before,
+            after,
+        )
+        // ③ 别的方法不动
+        assertEquals(helperBefore, SynthDex.insns(ok.dex, "Lt/Host;", "helper").map { it.opcode.name })
+        // ④ 池下标没变（不动池）
+        assertEquals(DexQuery.headerCounts(dex), DexQuery.headerCounts(ok.dex))
+        assertArrayEquals(
+            "method_ids 不该被动（L2 不动池）",
+            methodIdsBytes(dex), methodIdsBytes(ok.dex),
+        )
+    }
+
+    @Test
+    fun `L2 之后 dexlib2 仍能解析且 code_off 指向新位置`() {
+        val dex = SynthDex.host()
+        val two = prefix(dex, "Lt/Host;", "helper", emptyList(), "V").let { it + it }
+        val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", two) as DexEdit.Result.Ok
+        val parsed = SynthDex.parse(r.dex)
+        val m = parsed.classes.first { it.type == "Lt/Host;" }.methods.first { it.name == "run" }
+        assertEquals("指令数应为 2 + 原 2 条", 4, m.implementation!!.instructions.count())
+        // 新 code_off 与旧的不同（后面整体挪了）
+        assertTrue("code_off 应该变了（memmove 生效）", SynthDex.codeOff(r.dex, "Lt/Host;", "run") != SynthDex.codeOff(dex, "Lt/Host;", "run"))
+    }
+
+    @Test
+    fun `L2 的 debug_info 独占时被整体平移 prefix 个字`() {
+        val dex = SynthDex.host(debug = true)
+        assertTrue("夹具前提：run 应有 debug_info", SynthDex.debugInfoOff(dex, "Lt/Host;", "run") != 0)
+        val linesBefore = lineNumbers(dex)
+        val two = prefix(dex, "Lt/Host;", "helper", emptyList(), "V").let { it + it }
+        val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", two)
+        assertTrue("L2 应成功：$r", r is DexEdit.Result.Ok)
+        val out = (r as DexEdit.Result.Ok).dex
+        val linesAfter = lineNumbers(out)
+        assertEquals("行号条数应不变", linesBefore.size, linesAfter.size)
+        // 插了 2 条 35c（各 3 字）= 6 字 → 每个 codeAddress 应 +6
+        assertEquals(
+            "行号地址应整体后移 6 字",
+            linesBefore.map { it.first + 6 to it.second },
+            linesAfter,
+        )
+    }
+
+    @Test
+    fun `L2 遇到带 try 的方法拒绝（交回 L3），不硬改`() {
+        val dex = SynthDex.hostTryWithReturn()
+        // hostTryWithReturn 的 run() 带 1 个 try（6 字指令）；helper() 没有 → 拿 helper 当被调目标
+        // 前缀要**真的更长**（6 字不够：run 本身 6 字 → 会先撞上「该走 L0/L1」那条判据）
+        val pre = prefix(dex, "Lt/Host;", "helper", emptyList(), "V").let { it + it + it }
+        val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", pre)
+        assertTrue("带 try 应 NotApplicable，实际 $r", r is DexEdit.Result.NotApplicable)
+        assertTrue((r as DexEdit.Result.NotApplicable).reason.contains("try"))
+    }
+
+    @Test
+    fun `L2 在真实 dex 上插入：结构自检通过、能读回、耗时打点`() {
+        val apk = TestIo.requireSample("i.apk")
+        val dex = ZipFile(apk).use { z -> z.getInputStream(z.getEntry("classes.dex")).use { it.readBytes() } }
+        // 找**指令最短**的一个 code_item 且 tries_size == 0（要能插得比它长）
+        val item = DexWalk.mapItems(dex).first { it.type == DexFormat.TYPE_CODE_ITEM }
+        val w = DexWalk.walk(dex, item)
+        val b = DexBuffer(dex)
+        val cands = w.starts.filter { b.u16(it + DexFormat.CI_TRIES_SIZE) == 0 }
+            .sortedBy { b.u32AsInt(it + DexFormat.CI_INSNS_SIZE, "insns") }
+        // 反查到具体方法（要能定位到类/名/签名）
+        val hit = cands.asSequence().mapNotNull { co ->
+            val m = findMethodByCodeOff(dex, co) ?: return@mapNotNull null
+            val n = b.u32AsInt(co + DexFormat.CI_INSNS_SIZE, "insns")
+            Triple(m, co, n)
+        }.firstOrNull { it.third <= 4 }
+        assertTrue("应找到指令 <= 4 字且无 try 的方法", hit != null)
+        val found = hit!!
+        val cls = found.first.first
+        val name = found.first.second
+        val sig = found.first.third
+        val insnsCount = found.third
+
+        // 用池里已有的 invoke-static（3 字）**两条**拼前缀（6 字 > 4 字 → 必然变长）
+        val mIdx = DexPoolLookup.methodIdx(
+            dex, "Lcom/xixin/box/xiApplication;", "onCreate", emptyList(), "V",
+        ) ?: 0
+        val pre = shortArrayOf(0x71, mIdx.toShort(), 0, 0x71, mIdx.toShort(), 0)
+        assertTrue("前缀应比原指令长（$insnsCount 字）", pre.size > insnsCount)
+        val t0 = System.nanoTime()
+        val r = DexEdit.prependInsns(dex, cls, name, sig, pre)
+        val ms = (System.nanoTime() - t0) / 1_000_000
+        assertTrue("真实 dex 上 L2 应成功，实际 $r", r is DexEdit.Result.Ok)
+        val ok = r as DexEdit.Result.Ok
+        assertEquals("L2", ok.level)
+        println("L2 真实 dex 耗时 ${ms}ms；${ok.note}")
+
+        // 结构自检（最硬的判据）
+        val v = DexVerify.check(ok.dex)
+        assertEquals("真实 dex 上 L2 产物不该有问题：${v.problems.take(5)}", emptyList<String>(), v.problems)
+
+        // dexlib2 读得回来
+        val parsed = SynthDex.parse(ok.dex)
+        val m = parsed.classes.first { it.type == cls }.methods.first { it.name == name }
+        assertTrue("应能读出方法体", m.implementation != null)
+        println("L2 真实 dex：${dex.size} → ${ok.dex.size} 字节，${ms}ms")
+    }
+
+    @Test
+    fun `L0 与 L1 的级别标注不变（回归）`() {
+        val dex = SynthDex.host()
+        val same = DexEdit.replaceInsns(dex, "Lt/Host;", "run", "()V", shortArrayOf(0x0e, 0x0e, 0x0e, 0x0e))
+        assertTrue(same is DexEdit.Result.Ok)
+        assertEquals("L0", (same as DexEdit.Result.Ok).level)
+        val shorter = DexEdit.replaceInsns(dex, "Lt/Host;", "run", "()V", shortArrayOf(0x0e))
+        assertTrue(shorter is DexEdit.Result.Ok)
+        assertEquals("L1", (shorter as DexEdit.Result.Ok).level)
+    }
+
+    // ────────────────────── 辅助 ──────────────────────
+
+    private fun methodIdsBytes(dex: ByteArray): ByteArray {
+        val b = DexBuffer(dex)
+        val off = b.u32AsInt(DexFormat.H_METHOD_IDS_OFF, "mo")
+        val size = b.u32AsInt(DexFormat.H_METHOD_IDS_SIZE, "ms")
+        return dex.copyOfRange(off, off + size * 8)
+    }
+
+    private fun lineNumbers(dex: ByteArray): List<Pair<Int, Int>> =
+        SynthDex.parse(dex).classes.first { it.type == "Lt/Host;" }
+            .methods.first { it.name == "run" }.implementation!!
+            .debugItems
+            .filterIsInstance<com.android.tools.smali.dexlib2.iface.debug.LineNumber>()
+            .map { it.codeAddress to it.lineNumber }
+
+    /** 反查某个 code_off 属于哪个方法（类、方法名、签名）。 */
+    private fun findMethodByCodeOff(dex: ByteArray, codeOff: Int): Triple<String, String, String>? {
+        val parsed = SynthDex.parse(dex)
+        for (c in parsed.classes) {
+            for (m in c.methods) {
+                val impl = m.implementation ?: continue
+                val first = impl.instructions.firstOrNull() ?: continue
+                val start = (first as com.android.tools.smali.dexlib2.dexbacked.instruction.DexBackedInstruction)
+                    .instructionStart - DexFormat.CODE_ITEM_HEADER
+                if (start == codeOff) {
+                    val sig = "(" + m.parameterTypes.joinToString("") + ")" + m.returnType
+                    return Triple(c.type, m.name, sig)
+                }
+            }
+        }
+        return null
+    }
+}

@@ -359,6 +359,16 @@ internal object SynthDex {
         superType: String,
         methods: List<ImmutableMethod>,
         superMethods: List<ImmutableMethod> = emptyList(),
+        /**
+         * 目标 dex 版本（由 api 映射，见 dexlib2 的 `VersionMap`）。
+         *
+         * ⚠️ 默认 **21 → dex 035**：ART 的「父类/接口必须先于实现类出现」
+         * （`Invalid class definition ordering`）只在 **dex ≥ 037** 时检查
+         * （`DexFile::kClassDefinitionOrderEnforcedVersion`）——
+         * 要测那条判据必须用 api ≥ 25。**别的用例保持默认**，
+         * 因为 035 是最宽松的形态、也最接近「老包」。
+         */
+        dexApi: Int = 21,
     ): ByteArray {
         val classes = mutableListOf<ImmutableClassDef>()
         if (superMethods.isNotEmpty() || superType != "Ljava/lang/Object;") {
@@ -374,7 +384,7 @@ internal object SynthDex {
             clsType, 0x1, superType, null, null, null, null, methods,
         )
         val store = MemoryDataStore(64 * 1024)
-        DexPool.writeTo(store, ImmutableDexFile(Opcodes.forApi(21), classes))
+        DexPool.writeTo(store, ImmutableDexFile(Opcodes.forApi(dexApi), classes))
         return store.data
     }
 

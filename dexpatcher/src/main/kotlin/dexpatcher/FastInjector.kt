@@ -220,7 +220,71 @@ object FastInjector {
             encoded += insn.toList()
         }
 
-        // ── 第三步：把 invoke 插进目标方法 ──
+        // ── 第二步半（0.2.4 新）：先试 **L2**（段内 memmove，不动池）──
+        //
+        // 判据（全部满足才走 L2）：
+        //   ① 每条 call 的目标方法**已经在池里**（[DexPoolLookup.methodIdx] 查得到）
+        //      —— L2 不动池，指令里的 method_idx 必须现成可用
+        //   ② 目标方法 tries_size == 0（L2 不平移 try 的指令序号）
+        //   ③ 平移量不会让 class_data 的 code_off 变长
+        //
+        // ⚠️ **失败不静默降级**：L2 没采用时，原因记进 [l2Reason] 并拼进 L3 的 note
+        //    —— 用户看到「为什么这次慢」时能知道。
+        var l2Reason: String? = null
+        if (!spec.replaceBody) {
+            val resolved = ArrayList<Int>(spec.calls.size)
+            var poolMiss: String? = null
+            for (c in spec.calls) {
+                val mi = DexPoolLookup.methodIdx(
+                    dexBytes, c.owner, c.name, c.paramTypes, c.returnType,
+                )
+                if (mi == null) {
+                    poolMiss = "${c.owner}->${c.name} 不在池里（L2 不动池 → 得走 L3 池注入）"
+                    break
+                }
+                resolved += mi
+            }
+            if (poolMiss != null) {
+                l2Reason = poolMiss
+            } else {
+                // 用**真实** method_idx 重编码（L2 不需要占位符）
+                val realEncoded = ArrayList<Short>()
+                var encFail: String? = null
+                for ((i, call) in spec.calls.withIndex()) {
+                    when (val er = InstructionEncoder.encode(
+                        call, resolved[i], header.registersSize, header.insSize,
+                    )) {
+                        is InstructionEncoder.Result.Ok -> realEncoded += er.insns.toList()
+                        is InstructionEncoder.Result.Failed -> {
+                            encFail = "指令编码失败：${er.reason}"; break
+                        }
+                    }
+                }
+                if (encFail != null) {
+                    l2Reason = encFail
+                } else {
+                    when (val l2 = DexEdit.prependInsns(
+                        dexBytes = dexBytes,
+                        classType = spec.ownerType,
+                        methodName = spec.methodName,
+                        methodSignature = spec.methodSignature,
+                        newInsns = realEncoded.toShortArray(),
+                    )) {
+                        is DexEdit.Result.Ok -> return Result.Injected(
+                            dex = l2.dex,
+                            injectedCount = spec.calls.size,
+                            warnings = warnings,
+                            note = "L2 段内 memmove（不动池）：${dexBytes.size} → ${l2.dex.size} 字节 ｜ ${l2.note}",
+                        )
+                        is DexEdit.Result.NotApplicable -> l2Reason = l2.reason
+                    }
+                }
+            }
+        } else {
+            l2Reason = "replaceBody 不走 L2（L2 只做前置插入）"
+        }
+
+        // ── 第三步：把 invoke 插进目标方法（L3：池注入 + 全段重排）──
         //
         // 【为什么复用 PoolInjector 而不是 DexPatcher】
         // DexPatcher 的做法是「原文件 + 末尾追加新 code_item」，这会同时违反
@@ -270,6 +334,12 @@ object FastInjector {
                     // 完全不知道慢在哪一段，只能回来问我，我也只能靠猜。
                     append(" ｜ ")
                     append(patched.note)
+                    // ⚠️ **失败不静默降级**：L2 没采用必须说清原因
+                    //    （架构文档 §3.3 的纪律：`Failed(reason, tried=[…])`）
+                    if (l2Reason != null) {
+                        append(" ｜ L2 未采用：")
+                        append(l2Reason)
+                    }
                 },
             )
             is PoolInjector.Result.Failed ->

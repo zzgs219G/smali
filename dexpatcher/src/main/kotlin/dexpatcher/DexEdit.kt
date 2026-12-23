@@ -1,43 +1,41 @@
 package dexpatcher
 
-import java.security.MessageDigest
-import java.util.zip.Adler32
-
 /**
- * **等长改写**（架构文档 §3.3 的 L0 / L1）：只覆盖 `code_item` 的指令区，
- * 不改任何长度、不移动任何字节、不碰 map、不碰 class_data。
- *
- * ## 为什么这条最安全
- *
- * dex 里所有引用都是**绝对偏移**（`code_off`、`debug_info_off`、`string_data_off`…），
- * 只要某个项的长度变了，它后面所有偏移都要重算 —— 那是 L2（段内 memmove）/
- * L3（全段重排）的活。本类只做「新指令长度 <= 原指令长度」的情形：
+ * **分级写入的统一入口**（架构文档 §3.3 的 L0 / L1 / L2 落地）。
  *
  * ```
- * 新指令[n]        → 原样覆盖 insns[0..n)
- * 原指令剩余部分   → 用 nop（0x0000）填平（不足用 nop 补齐）
- * insns_size 不变  → 所有偏移不动
- * tries_size == 0  → 有 try 时 try_item 的 start_addr/insn_count 依赖指令布局；
- *                    L0/L1 用 nop 补平保持条数不变，但 try 覆盖的区间语义会变，
- *                    所以这里直接拒绝（交回调用方走全量）
- * debug_info       → 条数不变时 addr 仍合法；但指令被 nop 替换后行号对应的
- *                    语义已变，且如果新指令**条数**不同（靠 nop 补平）debug_info
- *                    的 addr 会错位 → 本类只在条数不变的 L0 保留 debug_info，
- *                    L1（条数变了）也保留（nop 只是填充，后续 addr 不变）
+ * DexEdit.apply(dex, edits, policy)
+ *   ├─ L0  等长改写      —— 条数完全相同，原地覆盖指令字；不碰任何偏移
+ *   ├─ L1  变短改写      —— 更短，末尾 nop 补平；不碰任何偏移
+ *   ├─ L2  段内 memmove  —— 变长，`code_item` 段内后移 + 全量绝对偏移补丁
+ *   └─ L3  PoolInjector  —— 池注入 + 全段重排（**不在本文件**，由 FastInjector 兜底）
  * ```
  *
- * ## 代价
+ * ## 各级的判据（照 §3.3）
  *
- * 一次全文件 SHA-1 + Adler32（O(n) 单遍）。30MB dex 约几十毫秒。
- * 没有额外分配、没有段重排 —— 这就是「快」的来源。
+ * | 级 | 什么时候能用 | 动哪些字节 |
+ * |---|---|---|
+ * | L0 | `newInsns.size == 原 insns_size`，`tries_size == 0` | 只有指令字 + 校验和 |
+ * | L1 | `newInsns.size < 原 insns_size`，`tries_size == 0` | 同上（末尾补 nop） |
+ * | L2 | 更长 或 带 try；**且**目标方法在 `code_item` 段内、无 `debug_info`（或可平移） | `code_item` 段后移 + 全部绝对偏移 |
+ *
+ * ⚠️ **失败不静默降级**：返回 [Result.Failed] 时 [Result.Failed.tried] 逐级
+ * 说明「为什么这一级不行」，调用方（`FastInjector`）再把失败原因拼进 L3 的 note。
+ * 拿不到原因就没法解释「为什么这次慢」。
+ *
+ * ⚠️ 三级共有的前提：**不动池**。所以指令里用到的 `method_idx` / `string_idx`
+ * 必须是「池里已有的下标」（见 [DexPoolLookup]）。查不到 → 不是 L2 的活，
+ * 直接 `Failed` 让调用方回落 L3。
  */
 object DexEdit {
 
+    /** 一次分级尝试的结果（[replaceInsns] 的老 API 见文件下半部分，保持不变）。 */
     sealed interface Result {
         /**
          * 成功。
          *
-         * @param level `"L0"`（条数完全相同，等长）或 `"L1"`（新指令更短，用 nop 补平）
+         * @param level `"L0"`（条数完全相同，等长）/ `"L1"`（新指令更短，用 nop 补平）
+         *              / `"L2"`（段内 memmove）
          * @param note  人类可读的说明（改了哪些字节）
          */
         data class Ok(
@@ -51,7 +49,7 @@ object DexEdit {
                 "Ok(level=$level, dex=${dex.size}B, padded=$padded)"
         }
 
-        /** 不适用（原因给调用方决定是否走 L2/L3/L4）。不是失败。 */
+        /** 不适用（原因给调用方决定是否走 L3）。不是坏结果。 */
         data class NotApplicable(val reason: String) : Result
     }
 
@@ -59,7 +57,7 @@ object DexEdit {
     private const val NOP = 0x0000
 
     /**
-     * 用 [newInsns] 覆盖目标方法的指令。
+     * 用 [newInsns] 覆盖目标方法的指令 —— **L0 / L1**（等长或更短，零偏移变化）。
      *
      * 判据（任一不满足 → [Result.NotApplicable]）：
      * - 方法存在、有方法体
@@ -78,8 +76,8 @@ object DexEdit {
         newInsns: ShortArray,
     ): Result {
         val src = DexBuffer(dexBytes)
-        val header = runCatching { DexPatcher.codeHeader(dexBytes, classType, methodName, methodSignature) }
-            .getOrNull() ?: return Result.NotApplicable("找不到方法 $classType->$methodName$methodSignature")
+        val header = DexPatcher.codeHeader(dexBytes, classType, methodName, methodSignature)
+            ?: return Result.NotApplicable("找不到方法 $classType->$methodName$methodSignature")
         val codeOff = header.codeOff
         val triesSize = src.u16(codeOff + DexFormat.CI_TRIES_SIZE)
         if (triesSize != 0) {
@@ -88,22 +86,16 @@ object DexEdit {
         val oldCount = src.u32AsInt(codeOff + DexFormat.CI_INSNS_SIZE, "insns_size")
         if (newInsns.size > oldCount) {
             return Result.NotApplicable(
-                "新指令(${newInsns.size} 字) 比原指令($oldCount 字) 长：需要 L2/L3（会改偏移），本路径不处理"
+                "新指令(${newInsns.size} 字) 比原指令($oldCount 字) 长：需要 L2（会改偏移），本路径不处理"
             )
         }
         if (newInsns.isEmpty()) {
             return Result.NotApplicable("新指令为空：至少需要一条 return 指令（不自动补）")
         }
-
-        // 新指令的末条必须正好结束（不允许把一条指令截成两半）
-        run {
+        if (!endsOnBoundary(newInsns)) {
             var i = 0
             while (i < newInsns.size) i += InstructionEncoder.width(newInsns[i].toInt() and 0xFF)
-            if (i != newInsns.size) {
-                return Result.NotApplicable(
-                    "新指令序列长度 ${newInsns.size} 不是合法指令边界（解码到 $i 字）"
-                )
-            }
+            return Result.NotApplicable("新指令序列长度 ${newInsns.size} 不是合法指令边界（解码到 $i 字）")
         }
 
         // outs_size：新调用可能要更多
@@ -112,37 +104,11 @@ object DexEdit {
         val outs = maxOf(oldOuts, needOuts)
 
         val out = dexBytes.copyOf()
-        val start = codeOff + DexFormat.CI_INSNS
-        for (i in newInsns.indices) {
-            val v = newInsns[i].toInt() and 0xFFFF
-            out[start + i * 2] = (v and 0xFF).toByte()
-            out[start + i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
-        }
+        writeInsns(out, codeOff + DexFormat.CI_INSNS, newInsns, fill = oldCount, fillValue = NOP)
+        if (outs != oldOuts) writeU16(out, codeOff + DexFormat.CI_OUTS_SIZE, outs)
+        DexShift.fixChecksums(out)
+
         val pad = oldCount - newInsns.size
-        for (i in 0 until pad) {
-            val off = start + (newInsns.size + i) * 2
-            out[off] = (NOP and 0xFF).toByte()
-            out[off + 1] = ((NOP ushr 8) and 0xFF).toByte()
-        }
-        // outs_size 变大就往回写（位置是 u16）
-        if (outs != oldOuts) {
-            val o = codeOff + DexFormat.CI_OUTS_SIZE
-            out[o] = (outs and 0xFF).toByte()
-            out[o + 1] = ((outs ushr 8) and 0xFF).toByte()
-        }
-
-        // checksum + signature（必须最后做）
-        val sha1 = MessageDigest.getInstance("SHA-1")
-        sha1.update(out, 0x20, out.size - 0x20)
-        System.arraycopy(sha1.digest(), 0, out, 0x0C, 20)
-        val adler = Adler32()
-        adler.update(out, 0x0C, out.size - 0x0C)
-        val sum = adler.value.toInt()
-        out[0x08] = (sum and 0xFF).toByte()
-        out[0x09] = ((sum ushr 8) and 0xFF).toByte()
-        out[0x0A] = ((sum ushr 16) and 0xFF).toByte()
-        out[0x0B] = ((sum ushr 24) and 0xFF).toByte()
-
         val level = if (pad == 0) "L0" else "L1"
         return Result.Ok(
             dex = out,
@@ -152,4 +118,301 @@ object DexEdit {
                 "outs_size $oldOuts → $outs；未移动任何偏移",
         )
     }
+
+    /**
+     * **L2：段内 memmove** —— 新指令**比原来的长**时用。
+     *
+     * 做法（照架构文档 §3.3 的 L2）：
+     * 1. 用原有 `code_item` 的头 + 新指令拼出新的 `code_item`
+     * 2. 在 `code_item` 段内把它**替换**进去（[DexShift.replaceItem] 会把后面整体后移，
+     *    并改写**所有**绝对偏移：`code_off` / `debug_info_off` / `string_data_off` /
+     *    `annotations_*` / `map_list` / header 的段偏移）
+     * 3. `map_list` 的 `code_item` 计数不变（不增项）→ 不需要改
+     *
+     * 前置条件（任一不满足 → [Result.NotApplicable]，由调用方回落 L3）：
+     * - `newInsns.size > 原 insns_size`（否则该走 L0/L1）
+     * - `tries_size == 0` —— 有 try 时 `try_item` 的 `start_addr` / `insn_count` 与
+     *   handler 的 `addr` 是按指令序号记的，插了前缀就得**全部**平移
+     *   （`TryBlockRemapper` 能算，但 L2 先不做：**保守比错好**）
+     * - **`debug_info_off == 0`，或该 `debug_info_item` 只被这一个方法引用**
+     *   —— debug_info 的 addr 是**指令序号**：插了 N 条前缀，它的状态机要整体 +N。
+     *   若**共用**（实测真实 dex 里同一份被 7571 个方法引用），改它会让别的方法行号全错 →
+     *   只有「独占」时才能改（`DebugInfoRemapper.remap(delta=N)`）
+     * - 平移量 Δ 不会让任何 `class_data` 的 `code_off` 的 uleb128 长度变化
+     *   （变长就要重编码 class_data → 那是 L3 的活；[DexShift] 会如实报出来）
+     */
+    fun prependInsns(
+        dexBytes: ByteArray,
+        classType: String,
+        methodName: String,
+        methodSignature: String,
+        newInsns: ShortArray,
+        /**
+         * 是否清空原指令只留 [newInsns]（`FastInjector.Spec.replaceBody`）。
+         *
+         * ⚠️ 走 L2 时**丢 tries 与 debug_info**（同 L3 的语义）：原指令没了，
+         * 它们的 addr 指向的指令已不存在。
+         */
+        replaceBody: Boolean = false,
+        /**
+         * `newInsns` 里哪些字是 `method_idx`，及其「要填的值」。
+         *
+         * L2 不动池，所以要写的下标**必须已经在池里**（调用方用
+         * [DexPoolLookup.methodIdx] 查好）。这里只负责写进去。
+         */
+        methodIdxWords: List<Int> = emptyList(),
+        methodIdxs: List<Int> = emptyList(),
+        /** 同上：`newInsns` 里哪些字是 `string_idx`，及要填的下标。 */
+        stringIdxWords: List<Int> = emptyList(),
+        stringIdxs: List<Int> = emptyList(),
+    ): Result {
+        if (newInsns.isEmpty()) return Result.NotApplicable("新指令为空")
+        if (!endsOnBoundary(newInsns)) {
+            return Result.NotApplicable("新指令序列长度 ${newInsns.size} 不是合法指令边界")
+        }
+        val src = DexBuffer(dexBytes)
+        val header = DexPatcher.codeHeader(dexBytes, classType, methodName, methodSignature)
+            ?: return Result.NotApplicable("找不到方法 $classType->$methodName$methodSignature")
+        val co = header.codeOff
+        val triesSize = src.u16(co + DexFormat.CI_TRIES_SIZE)
+        val oldCount = src.u32AsInt(co + DexFormat.CI_INSNS_SIZE, "insns_size")
+        val oldDbgOff = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "debug_info_off")
+
+        if (triesSize != 0 && !replaceBody) {
+            return Result.NotApplicable(
+                "目标方法带 $triesSize 个 try/catch：L2 不平移 try 的指令序号（走 L3）"
+            )
+        }
+        if (!replaceBody && newInsns.isEmpty()) {
+            return Result.NotApplicable("没有要插的指令")
+        }
+        // ⚠️ 这里**不能**拿 `newInsns.size <= oldCount` 当判据。
+        //    `prependInsns` 是「前置」语义（prefix + 原指令），插完之后 code_item
+        //    必然更长 → Δ 恒 > 0。往一个 50 字的方法前面插 3 字，前缀当然比 50 短，
+        //    但它照样是 L2 的活。
+        //    （`newInsns.size <= oldCount` 是 [replaceInsns] 的 L0/L1 判据 ——
+        //      那是「整段替换」语义，两者不是一回事。第一版写错了，导致
+        //      真实 dex 上「1 字的方法插 3 字前缀」被误判成「该走 L0/L1」。）
+
+        // ── 拼出新的 code_item ──
+        val prefix = newInsns.copyOf()
+        for (i in methodIdxWords.indices) {
+            val w = methodIdxWords[i]
+            val v = methodIdxs.getOrNull(i)
+                ?: return Result.NotApplicable("methodIdxWords[$i]=$w 没有对应的 methodIdx")
+            if (w !in prefix.indices) return Result.NotApplicable("methodIdxWords[$i]=$w 越界")
+            prefix[w] = v.toShort()
+        }
+        for (i in stringIdxWords.indices) {
+            val w = stringIdxWords[i]
+            val v = stringIdxs.getOrNull(i)
+                ?: return Result.NotApplicable("stringIdxWords[$i]=$w 没有对应的 stringIdx")
+            if (w !in prefix.indices) return Result.NotApplicable("stringIdxWords[$i]=$w 越界")
+            prefix[w] = v.toShort()
+        }
+
+        // ── 第一步：debug_info（若有，且**独占**）──
+        //
+        // debug_info 里的 addr 是**指令序号**：前面插了 prefix.size 个字，
+        // 它的状态机就得整体 +prefix.size（`DebugInfoRemapper` 已实现：在最前面
+        // 加一条 `DBG_ADVANCE_PC(delta)`）。
+        //
+        // ⚠️ 只能改**独占**的（refcount == 1）。真实 dex 里 debug_info 高度共用
+        // （实测同一份被 7571 个方法引用）—— 改了它，别的方法行号全错。
+        // 共用时**保留指针、不平移**（与 `PoolInjector` 同语义：那个方法自己的
+        // 行号会偏 prefix.size 行，但别的方法不受影响）。
+        var work = dexBytes
+        var dbgOffAfter = -1
+        var dbgNote: String
+        if (oldDbgOff == 0 || replaceBody) {
+            dbgNote = if (replaceBody) "replaceBody → 丢 debug_info" else "原方法无 debug_info"
+        } else {
+            val refs = countDebugInfoRefs(dexBytes, oldDbgOff)
+            if (refs == 1) {
+                val newDbg = runCatching {
+                    DebugInfoRemapper.remap(
+                        dexBytes, oldDbgOff, identityMaps(dexBytes),
+                        addressDelta = prefix.size,
+                    )
+                }.getOrNull()
+                if (newDbg == null) {
+                    return Result.NotApplicable("debug_info@$oldDbgOff 重写失败（走 L3）")
+                }
+                val dbgLen = DexWalk.itemLength(dexBytes, DexFormat.TYPE_DEBUG_INFO_ITEM, oldDbgOff)
+                when (val r = DexShift.replaceItem(work, oldDbgOff, dbgLen, newDbg, align = 1)) {
+                    is DexShift.Outcome.Failed ->
+                        return Result.NotApplicable("debug_info 平移做不了（${r.reason}），走 L3")
+                    is DexShift.Outcome.Ok -> {
+                        work = r.dex
+                        // ⚠️ debug_info 是 **1 字节对齐**的段：新项多了几个字节之后，
+                        //    段内**后面**的 item 和段外后面的 4 字节对齐段（code_item / …）
+                        //    全都错位了。而 1 字节对齐的段里**不许塞填充**（ART 按
+                        //    「起点 + 项数」紧密遍历）→ 只能在**段尾**补零把总量凑成 4 的倍数。
+                        val g = (4 - r.delta % 4) % 4
+                        if (g > 0) {
+                            val secEnd = debugInfoSectionEnd(work)
+                            when (val gap = DexShift.insertGap(work, secEnd, g)) {
+                                is DexShift.Outcome.Failed ->
+                                    return Result.NotApplicable("debug_info 对齐补偿做不了（${gap.reason}）")
+                                is DexShift.Outcome.Ok -> {
+                                    work = gap.dex
+                                    dbgNote = "debug_info 独占 → 已靠一条 DBG_ADVANCE_PC(${prefix.size}) 整体平移" +
+                                        "（+${r.delta} 字节，段尾补 $g 字节对齐）"
+                                }
+                            }
+                        } else {
+                            dbgNote = "debug_info 独占 → 已靠一条 DBG_ADVANCE_PC(${prefix.size}) 整体平移（+${r.delta} 字节）"
+                        }
+                    }
+                }
+                // replaceItem 是**就地替换**：新项仍从 oldDbgOff 开始
+                dbgOffAfter = oldDbgOff
+            } else {
+                dbgNote = "debug_info 被 $refs 个方法共用 → 不能就地平移（改它会让别人的行号全错），" +
+                    "保留原指针（本方法行号会偏 ${prefix.size} 行）"
+                dbgOffAfter = oldDbgOff
+            }
+        }
+
+        // ── 第二步：code_item ──
+        // ⚠️ 第一步可能让 code_item 的位置变了 → 重新定位（不能用上面那个 co）
+        val h2 = DexPatcher.codeHeader(work, classType, methodName, methodSignature)
+            ?: return Result.NotApplicable("第一步之后找不到方法 $classType->$methodName$methodSignature")
+        val co2 = h2.codeOff
+        val src2 = DexBuffer(work)
+        val oldCount2 = src2.u32AsInt(co2 + DexFormat.CI_INSNS_SIZE, "insns_size")
+        val oldInsns = readInsns(work, co2, oldCount2)
+        val merged: ShortArray = if (replaceBody) prefix else concat(prefix, oldInsns)
+        val insSize = src2.u16(co2 + DexFormat.CI_INS_SIZE)
+        val oldRegs = src2.u16(co2 + DexFormat.CI_REGISTERS_SIZE)
+        val oldOuts = src2.u16(co2 + DexFormat.CI_OUTS_SIZE)
+
+        // registers_size：replaceBody 时原寄存器数为原指令定的 → 按新指令重算
+        val regs = if (replaceBody) maxOf(insSize, PoolInjector.highestRegisterUsed(prefix) + 1) else oldRegs
+        val outs = maxOf(
+            oldOuts,
+            InstructionEncoder.requiredOuts(prefix),
+            if (replaceBody) 0 else InstructionEncoder.requiredOuts(oldInsns),
+        )
+
+        val oldLen = DexWalk.itemLength(work, DexFormat.TYPE_CODE_ITEM, co2)
+        val newCodeTmp = CodeItemBuilder.build(
+            registersSize = regs,
+            insSize = insSize,
+            outsSize = outs,
+            insns = merged,
+            debugInfoOff = 0L,
+        )
+        // 平移量：本次替换会让 [oldAlignedEnd, …) 整体后移 delta
+        val oldAlignedEnd = DexWalk.alignUp(co2 + oldLen, 4)
+        val delta = DexWalk.alignUp(co2 + newCodeTmp.size, 4) - oldAlignedEnd
+        // debug_info 若排在 code_item **后面**（真实 dex 就是这样：code_item 段在前），
+        // 它会被这一步挪走 → 新 code_item 里写的 debug_info_off 要预先把 delta 加上。
+        val finalDbg = when {
+            dbgOffAfter < 0 -> 0
+            dbgOffAfter >= oldAlignedEnd -> dbgOffAfter + delta
+            else -> dbgOffAfter
+        }
+        val newCode = CodeItemBuilder.build(
+            registersSize = regs,
+            insSize = insSize,
+            outsSize = outs,
+            insns = merged,
+            debugInfoOff = finalDbg.toLong(),
+        )
+
+        val shifted = DexShift.replaceItem(work, co2, oldLen, newCode, align = 4)
+        when (shifted) {
+            is DexShift.Outcome.Failed ->
+                // ⚠️ 这**不是**失败：是「L2 做不到」。让调用方回落到 L3 池注入
+                return Result.NotApplicable("L2 不平移（${shifted.reason}）")
+            is DexShift.Outcome.Ok -> {
+                // 自检：结构错了不许交出去（ART 拒收的那类错 dexlib2 看不出来）
+                val v = DexVerify.check(shifted.dex)
+                if (!v.clean) {
+                    return Result.NotApplicable(
+                        "L2 产物结构自检失败（已放弃，不交出坏 dex）：${v.problems.take(3)}"
+                    )
+                }
+                return Result.Ok(
+                    dex = shifted.dex,
+                    level = "L2",
+                    padded = 0,
+                    note = "段内 memmove（L2）：insns ${oldCount2} → ${merged.size} 字，" +
+                        "后面整体后移 ${shifted.delta} 字节（全部绝对偏移已改写）；$dbgNote",
+                )
+            }
+        }
+    }
+
+    /**
+     * 「恒等」的池映射表（`DebugInfoRemapper.remap` 要求一个 `Maps`，
+     * 而 L2 **不动池** → 每个下标都映射到自己）。
+     */
+    private fun identityMaps(dex: ByteArray): EncodedValueRemapper.Maps {
+        val b = DexBuffer(dex)
+        fun id(n: Int) = IntArray(n) { it }
+        return EncodedValueRemapper.Maps(
+            stringMap = id(b.u32AsInt(DexFormat.H_STRING_IDS_SIZE, "ss")),
+            typeMap = id(b.u32AsInt(DexFormat.H_TYPE_IDS_SIZE, "ts")),
+            fieldMap = id(b.u32AsInt(DexFormat.H_FIELD_IDS_SIZE, "fs")),
+            methodMap = id(b.u32AsInt(DexFormat.H_METHOD_IDS_SIZE, "ms")),
+            protoMap = id(b.u32AsInt(DexFormat.H_PROTO_IDS_SIZE, "ps")),
+        )
+    }
+
+    // ────────────────────── 小工具 ──────────────────────
+
+    /** 新指令是否正好收在指令边界上（最后一条的宽度不越界）。 */
+    private fun endsOnBoundary(insns: ShortArray): Boolean {
+        var i = 0
+        while (i < insns.size) {
+            val w = InstructionEncoder.width(insns[i].toInt() and 0xFF)
+            if (i + w > insns.size) return false
+            i += w
+        }
+        return i == insns.size
+    }
+
+    private fun concat(a: ShortArray, b: ShortArray): ShortArray {
+        val out = ShortArray(a.size + b.size)
+        System.arraycopy(a, 0, out, 0, a.size)
+        System.arraycopy(b, 0, out, a.size, b.size)
+        return out
+    }
+
+    private fun readInsns(dex: ByteArray, codeOff: Int, count: Int): ShortArray {
+        val start = codeOff + DexFormat.CI_INSNS
+        return ShortArray(count) { i ->
+            val o = start + i * 2
+            ((dex[o].toInt() and 0xFF) or ((dex[o + 1].toInt() and 0xFF) shl 8)).toShort()
+        }
+    }
+
+    private fun writeInsns(out: ByteArray, at: Int, insns: ShortArray, fill: Int, fillValue: Int) {
+        for (i in 0 until fill) {
+            val v = if (i < insns.size) (insns[i].toInt() and 0xFFFF) else fillValue
+            out[at + i * 2] = (v and 0xFF).toByte()
+            out[at + i * 2 + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+    }
+
+    private fun writeU16(out: ByteArray, at: Int, v: Int) {
+        out[at] = (v and 0xFF).toByte()
+        out[at + 1] = ((v ushr 8) and 0xFF).toByte()
+    }
+
+    /** 有多少个 `code_item` 的 `debug_info_off` 指向 [dbgOff]。 */
+    private fun countDebugInfoRefs(dex: ByteArray, dbgOff: Int): Int = runCatching {
+        val item = DexWalk.mapItems(dex).first { it.type == DexFormat.TYPE_CODE_ITEM }
+        val w = DexWalk.walk(dex, item)
+        val b = DexBuffer(dex)
+        w.starts.count { b.u32AsInt(it + DexFormat.CI_DEBUG_INFO_OFF, "dbg") == dbgOff }
+    }.getOrElse { 2 }        // 查不出来就按「共用」处理（保守：丢行号而不是改坏）
+
+    /** `debug_info` 段的**尾**（最后一个 item 结束处）。段不存在 → -1。 */
+    private fun debugInfoSectionEnd(dex: ByteArray): Int = runCatching {
+        val item = DexWalk.mapItems(dex).firstOrNull { it.type == DexFormat.TYPE_DEBUG_INFO_ITEM } ?: return -1
+        DexWalk.walk(dex, item).end
+    }.getOrDefault(-1)
 }
