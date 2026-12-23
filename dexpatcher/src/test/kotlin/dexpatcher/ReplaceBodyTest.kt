@@ -42,7 +42,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
                 calls = calls, replaceBody = true,
             ),
@@ -81,7 +81,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
                 calls = calls, replaceBody = true,
             ),
@@ -113,7 +113,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
                 calls = calls, replaceBody = true,
             ),
@@ -144,7 +144,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
                 calls = calls, replaceBody = true,
             ),
@@ -187,7 +187,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "num", methodSignature = "()I",
                 calls = calls, replaceBody = true,
             ),
@@ -216,7 +216,7 @@ class ReplaceBodyTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
                 calls = calls, replaceBody = true,
             ),

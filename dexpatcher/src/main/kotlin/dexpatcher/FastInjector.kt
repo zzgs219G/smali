@@ -11,7 +11,7 @@ package dexpatcher
  *     └─ FastInjector.tryInject()      ← 本文件
  *           ├─ 池注入 + 指令注入 → PoolInjector.addMethodRefs()
  *           └─ 不适用 → 返回 NotApplicable(原因)
- *                          └─ 调用方退回 DexCallInjector.inject()（全量）
+ *                          └─ 不适用 → 调用方按自己的策略放弃或报错（原 DexCallInjector 已删）
  * ```
  *
  * ⚠️ 这里**不走** [DexPatcher.replaceCode]：它「原文件末尾追加新 code_item」
@@ -30,6 +30,29 @@ package dexpatcher
  */
 object FastInjector {
 
+    /**
+     * 一次注入的规格（原 `FastInjector.Spec` —— 2026-12-23 删 `DexCallInjector` 时搬来）。
+     *
+     * @param ownerType 目标类描述符（`Lcom/foo/Bar;`）
+     * @param methodName 目标方法名
+     * @param methodSignature 目标方法签名（`(Landroid/os/Bundle;)V`）
+     * @param calls 要插的 invoke（`SmaliCallParser.parseAll` 的产物）
+     * @param replaceBody 清空原方法体只留注入（`InjectionMode.REPLACE_BODY`）
+     */
+    data class Spec(
+        val ownerType: String,
+        val methodName: String,
+        val methodSignature: String = "(Landroid/os/Bundle;)V",
+        val calls: List<SmaliCallParser.Call>,
+        /**
+         * 清空原方法体，只留注入调用（0.2.1 起支持 —— `InsnPatch.replaceBody`）。
+         *
+         * ⚠️ 与 `DexCallInjector` 时代一样的语义：**不**补 invoke-super
+         * （它只在「方法不存在 → 新建」时才补）。
+         */
+        val replaceBody: Boolean = false,
+    )
+
     /** 增量路径的结论。 */
     sealed interface Result {
         /** 成功，[dex] 是新字节 */
@@ -39,6 +62,14 @@ object FastInjector {
             val warnings: List<String>,
             /** 增量耗时的事实，供日志说明「快在哪」 */
             val note: String,
+            /**
+             * 这次注入是不是**新建了方法**（目标方法原本不存在）。
+             *
+             * 原 `DexCallInjector.Outcome.Injected.createdMethod`（2026-12-23
+             * 删 DexCallInjector 时搬来）—— 消费方用它区分「插进已有方法」与
+             * 「新建了一个方法」（日志/UI 文案不同）。
+             */
+            val createdMethod: Boolean = false,
         ) : Result {
             /** 同 [DexPatcher.Outcome.Ok]：`dex` 是几十 MB 的数组，不能让默认 toString 打出来。 */
             override fun toString(): String =
@@ -63,11 +94,11 @@ object FastInjector {
      * 不适用时返回 [Result.NotApplicable]，让调用方退回全量。
      *
      * @param dexBytes 目标 dex 的原始字节
-     * @param spec 与 [DexCallInjector.inject] 完全相同的规格
+     * @param spec 与 [Spec]（原 DexCallInjector.Spec）
      */
     fun tryInject(
         dexBytes: ByteArray,
-        spec: DexCallInjector.Spec,
+        spec: Spec,
         /** 池注入各阶段完成时回调，用于 UI 显示「现在在做什么」 */
         onStage: ((String) -> Unit)? = null,
     ): Result {
@@ -76,7 +107,7 @@ object FastInjector {
         // ⚠️ 2026-12-23 起**支持**了（`InsnPatch.replaceBody`）：增量路径不拷原指令，
         // 只保留 newInsns（注入的 calls + 兜底 return）。
         // 以前这里直接 NotApplicable → jian_box 的 REPLACE_BODY 只能走
-        // DexCallInjector 的「dexlib2 全量重写」（慢）。
+        // 旧 DexCallInjector 的「dexlib2 全量重写」（慢，已删）。
         //
         // 语义对齐 DexCallInjector.replaceBody（那段是参考实现）：
         //   · 原指令整段丢弃（含它自带的 return）
@@ -269,7 +300,7 @@ object FastInjector {
      */
     private fun createMethod(
         dexBytes: ByteArray,
-        spec: DexCallInjector.Spec,
+        spec: Spec,
         onStage: ((String) -> Unit)?,
     ): Result {
         if (spec.calls.isEmpty()) return Result.NotApplicable("没有要插入的调用")
@@ -378,6 +409,7 @@ object FastInjector {
                 injectedCount = spec.calls.size,
                 warnings = warnings,
                 note = "新建方法 + 注入：${dexBytes.size} → ${added.dex.size} 字节 ｜ ${added.note}",
+                createdMethod = true,
             )
             is PoolInjector.Result.Failed ->
                 Result.NotApplicable("新建方法失败：${added.reason}")

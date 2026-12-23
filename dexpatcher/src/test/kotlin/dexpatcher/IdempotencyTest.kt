@@ -25,7 +25,7 @@ class IdempotencyTest {
     )
 
     private fun spec(calls: List<SmaliCallParser.Call>, replaceBody: Boolean = false) =
-        DexCallInjector.Spec(
+        FastInjector.Spec(
             ownerType = "Lt/Host;", methodName = "run", methodSignature = "()V",
             calls = calls, replaceBody = replaceBody,
         )

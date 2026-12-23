@@ -260,7 +260,7 @@ internal object PoolInjector {
         /**
          * **替换方法体**：不拷原指令，重建出来的 code_item 里只有 [newInsns]。
          *
-         * 用途：`DexCallInjector.Spec.replaceBody`（jian_box 的 `REPLACE_BODY`
+         * 用途：`FastInjector.Spec.replaceBody`（jian_box 的 `REPLACE_BODY`
          * 打桩 / 劫持模式）。在此之前那条路只能走「dexlib2 全量重写」
          * （`DexPool.writeTo`）。
          *

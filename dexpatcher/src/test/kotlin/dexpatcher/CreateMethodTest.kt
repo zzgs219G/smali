@@ -35,7 +35,7 @@ class CreateMethodTest {
         val dex = SynthDex.host()
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "brandNew", methodSignature = "()V",
                 calls = listOf(call()),
             ),
@@ -66,7 +66,7 @@ class CreateMethodTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Sub;", methodName = "onCreate",
                 methodSignature = "(Landroid/os/Bundle;)V",
                 calls = listOf(call()),
@@ -91,7 +91,7 @@ class CreateMethodTest {
         val dex = SynthDex.host()   // Lt/Host; 的父类是 Ljava/lang/Object;
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "brandNew", methodSignature = "()V",
                 calls = listOf(call()),
             ),
@@ -108,7 +108,7 @@ class CreateMethodTest {
         val dex = SynthDex.host()
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "newInt", methodSignature = "()I",
                 calls = listOf(call()),
             ),
@@ -137,7 +137,7 @@ class CreateMethodTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Sub;", methodName = "brandNew", methodSignature = "()V",
                 calls = listOf(call()),
             ),
@@ -162,7 +162,7 @@ class CreateMethodTest {
         )
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Sub;", methodName = "brandNew", methodSignature = "()V",
                 calls = listOf(call()),
             ),
@@ -180,7 +180,7 @@ class CreateMethodTest {
         val dex = SynthDex.host()
         val r = FastInjector.tryInject(
             dex,
-            DexCallInjector.Spec(
+            FastInjector.Spec(
                 ownerType = "Lt/Host;", methodName = "brandNew", methodSignature = "()V",
                 calls = listOf(call()),
             ),

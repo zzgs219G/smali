@@ -111,14 +111,14 @@ object DexPatcher {
      *
      * 仅保留给「历史记录 / 对照实验」，新代码请走：
      * ```
-     * PoolInjector.addMethodRefs(...)     或     DexCallInjector.inject(...)
+     * PoolInjector.addMethodRefs(...)  或  FastInjector.tryInject(...)
      * ```
      *
      * @param dexBytes 原始 dex
      */
     @Deprecated(
         "违反 ART 布局约束（map 递增 / 物理顺序 / 零填充 / 同 type 连续），产物会被 ART 拒收；" +
-            "请改用 PoolInjector.addMethodRefs() 或 DexCallInjector.inject()",
+            "请改用 PoolInjector.addMethodRefs() 或 FastInjector.tryInject()",
         level = DeprecationLevel.WARNING,
     )
     fun replaceCode(dexBytes: ByteArray, req: ReplaceCodeRequest): Outcome {
@@ -414,7 +414,8 @@ object DexPatcher {
      *
      * 用途（2026-12-23，§1.3 ②）：`FastInjector.tryInject` 在「目标方法不存在 →
      * 要新建」时得知道父类 —— 生命周期方法不调 `invoke-super` 会让宿主状态机
-     * 断裂（与 `DexCallInjector.buildSuperCall` 同一条纪律）。
+     * 断裂（同 `DexCallInjector.buildSuperCall` 的纪律 —— 那个类已删，
+     * 现在这段在 `FastInjector.createMethod` 里）。
      *
      * `superclass_idx` 是 `NO_INDEX`（0xFFFFFFFF）时返回 null（`Object` 自己 /
      * 接口）。`class_def` 找不到也返回 null。

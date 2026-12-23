@@ -66,7 +66,7 @@ class MapCountConsistencyTest {
     @Test
     fun `注入后 map 计数与实际条目一致`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             ownerType = "Lt/Host;",
             methodName = "run",
             methodSignature = "()V",

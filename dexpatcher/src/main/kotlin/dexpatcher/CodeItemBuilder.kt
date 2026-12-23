@@ -56,7 +56,7 @@ internal object CodeItemBuilder {
      * @param insSize 入参寄存器数（实例方法 = 参数个数 + 1）
      * @param outsSize 出参寄存器数上限（本方法要调别的带参方法时需足够大）
      * @param insns 已经编码好的 16 位指令字序列。这里刻意收 `ShortArray` 而非
-     *              指令对象：编码逻辑属于 [DexCallInjector] 那一层，
+     *              指令对象：编码逻辑属于 InstructionEncoder 那一层，
      *              本包只负责「把给定的指令字写进合法的 code_item」
      */
     /**
@@ -184,7 +184,7 @@ internal object CodeItemBuilder {
         val triesSize = buf.u16(codeOff + DexFormat.CI_TRIES_SIZE)
         require(triesSize == 0) {
             "目标方法带 $triesSize 个 try/catch 块，当前增量写入路径暂不支持。" +
-                "请改用全量重写（DexCallInjector）"
+                "请改用不走 rawCodeOf 的路径（该入口只用于 @Deprecated 的 replaceCode）"
         }
         val len = byteLength(insnsSize)
         return buf.bytes(codeOff, len)

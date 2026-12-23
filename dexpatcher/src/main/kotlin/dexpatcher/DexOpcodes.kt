@@ -11,7 +11,7 @@ import com.android.tools.smali.dexlib2.Opcodes
  *
  * 这不是理论风险：`docs/项目介绍.md` 里点名批评过 apktool 路线的同一个坑
  * （「dex 版本头被写回 035，导致 Compose 包 ICCE 闪退」）。本工程原本
- * 在 `DexCallInjector` / `PayloadBaker` 里犯的是同一个错，只是症状更隐蔽：
+ * 在 `PayloadBaker` / 已删的 `DexCallInjector` 里犯的是同一个错，只是症状更隐蔽：
  * 宿主用的是 039-only 指令（`invoke-custom`、method handle、接口私有方法）时，
  * 034/035 的校验器会拒收整个 dex。
  *

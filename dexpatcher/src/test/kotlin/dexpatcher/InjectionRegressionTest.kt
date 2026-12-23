@@ -33,7 +33,7 @@ class InjectionRegressionTest {
     @Test
     fun `多条 calls 的每条 invoke 都指向自己的方法`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             ownerType = "Lt/Host;",
             methodName = "run",
             methodSignature = "()V",
@@ -68,7 +68,7 @@ class InjectionRegressionTest {
     @Test
     fun `重复的调用共用同一个 method_idx`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll(
                 "invoke-static {}, Lt/Ext;->same()V\ninvoke-static {}, Lt/Ext;->same()V"
@@ -102,7 +102,7 @@ class InjectionRegressionTest {
         val dex = SynthDex.host()
         val beforeCount = SynthDex.parse(dex).methodSection.size
 
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Host;->helper()V").first,
         )
@@ -129,7 +129,7 @@ class InjectionRegressionTest {
     @Test
     fun `同签名不同 owner 的两条调用共享 proto 但各有自己的 method_idx`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll(
                 """
@@ -177,7 +177,7 @@ class InjectionRegressionTest {
         val call = SmaliCallParser.parseLine(
             "invoke-static {v20, v21, v22, v23}, Lt/Ext;->wide(IIII)V"
         )
-        val spec = DexCallInjector.Spec("Lt/Host;", "run", "()V", listOf(call))
+        val spec = FastInjector.Spec("Lt/Host;", "run", "()V", listOf(call))
 
         val r = FastInjector.tryInject(dex, spec)
         assertTrue("应注入成功，实际：$r", r is FastInjector.Result.Injected)
@@ -244,7 +244,7 @@ class InjectionRegressionTest {
         assertEquals("夹具的前提：原方法 outs_size 应为 0", 0, SynthDex.outsSize(dex, "Lt/Host;", "run"))
 
         val call = SmaliCallParser.parseLine("invoke-static {v1, v1, v1}, Lt/Ext;->three(III)V")
-        val spec = DexCallInjector.Spec("Lt/Host;", "run", "()V", listOf(call))
+        val spec = FastInjector.Spec("Lt/Host;", "run", "()V", listOf(call))
         val r = FastInjector.tryInject(dex, spec)
         assertTrue("应注入成功，实际：$r", r is FastInjector.Result.Injected)
         val out = (r as FastInjector.Result.Injected).dex
@@ -281,7 +281,7 @@ class InjectionRegressionTest {
         val beforeDbg = SynthDex.debugInfoOff(dex, "Lt/Host;", "run")
         assertNotEquals("夹具的前提：原方法应带 debug_info", 0, beforeDbg)
 
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )
@@ -323,7 +323,7 @@ class InjectionRegressionTest {
             .map { it.codeAddress to it.lineNumber }
         assertTrue("夹具的前提：原方法应带行号", beforeLines.isNotEmpty())
 
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll(
                 "invoke-static {}, Lt/Ext;->a()V\ninvoke-static {}, Lt/Ext;->b()V"
@@ -366,7 +366,7 @@ class InjectionRegressionTest {
         val preHome = java.io.File(home).list()?.toSet() ?: emptySet()
 
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )
@@ -391,7 +391,7 @@ class InjectionRegressionTest {
         //    这条原来断言「返回 NotApplicable」—— 那时确实不支持。
         //    现在的判据：应 Injected，且方法体只剩注入指令 + 兜底 return。
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
             replaceBody = true,
@@ -410,7 +410,7 @@ class InjectionRegressionTest {
         // ⚠️ 2026-12-23 改：§1.3 ② 做了 —— 方法不存在不再退回 DexCallInjector 全量。
         //    现在走 `PoolInjector.addMethods` 新建（自研）。
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "noSuchMethod", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )
@@ -427,7 +427,7 @@ class InjectionRegressionTest {
     @Test
     fun `同一注入跑两遍不产生重复的 method_ids`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )
@@ -454,7 +454,7 @@ class InjectionRegressionTest {
     @Test
     fun `注入产物能被 dexlib2 完整解析`() {
         val dex = SynthDex.host()
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll(
                 "invoke-static {}, Lt/Ext;->a()V\ninvoke-virtual {p0}, Lt/Ext;->b()V"
@@ -492,7 +492,7 @@ class InjectionRegressionTest {
         assertEquals("前置：start 0", 0, before[0].startCodeAddress)
         assertEquals("前置：count 4", 4, before[0].codeUnitCount)
 
-        val spec = DexCallInjector.Spec(
+        val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
             SmaliCallParser.parseAll("invoke-static {}, Lt/Ext;->a()V").first,
         )

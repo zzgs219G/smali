@@ -34,7 +34,7 @@ object DexQuery {
     /** 一条方法（jian_box 的 `ExistingMethod` 就是这个的 methods 项）。 */
     data class MethodInfo(
         val name: String,
-        /** `(Landroid/os/Bundle;)V` —— 与 `DexCallInjector.Spec.methodSignature` 同形 */
+        /** `(Landroid/os/Bundle;)V` —— 与 `FastInjector.Spec.methodSignature` 同形 */
         val signature: String,
         val accessFlags: Int,
     ) {
@@ -83,6 +83,18 @@ object DexQuery {
             methods = methods,
         )
     }.getOrNull()
+
+    /**
+     * 这个类在不在 dex 里（**只看类定义**，不看字符串池）。
+     *
+     * 原 `DexCallInjector.containsClass`（2026-12-23 删 `DexCallInjector` 时搬来）——
+     * 3 个消费方都在用（Dex2C 的 `d2cbridge.Main` 用它做 loader 冲突检测、
+     * jian_box 的 `ApkInjectPipeline`、artifact-pipeline）。
+     */
+    fun containsClass(dexBytes: ByteArray, classType: String): Boolean = runCatching {
+        val df = DexBackedDexFile.open(dexBytes) ?: return false
+        df.classes.any { it.type == classType }
+    }.getOrDefault(false)
 
     /**
      * 遍历 dex 里所有**类**名。
