@@ -24,7 +24,13 @@ internal object DexWalk {
     /** `map_list` 的一项。 */
     class MapItem(val type: Int, val count: Int, val offset: Int)
 
-    /** 走完一段的结果：每个 item 的起点 + 段尾位置（未做向下一段的对齐）。 */
+    /**
+     * 走完一段的结果：每个 item 的起点 + 段尾位置（未做向下一段的对齐）。
+     *
+     * ⚠️ **`starts` 是严格升序的**（每个 item 长度都 > 0，对齐只会再推后）——
+     * `DexVerify` 的引用完整性检查靠这一点用 `binarySearch`（见那里的注释）。
+     * 改 `walk` 时别破坏这个不变量。
+     */
     class Walked(val starts: IntArray, val end: Int)
 
     /** 读 `map_list`，按 `offset` 升序返回（含 `map_list` 自己那一项）。 */

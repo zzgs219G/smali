@@ -307,6 +307,8 @@ internal object PoolInjector {
          * ⚠️ 只影响崩溃栈的行号/变量名（变成 `??`），不影响功能与防护。
          */
         stripDebugInfo: Boolean = false,
+        /** 产物是否过一遍 [DexVerify] 结构自检（默认 true；0.2.8 新，见 [addMethodRefsImpl]） */
+        verifyResult: Boolean = true,
     ): Result {
         // ⚠️ 2026-12-23 放宽：**有 insnPatch 或 strings 时也允许 refs 为空** ——
         //    `FastInjector.setBodyToString` 就是这种情况（把方法体换成
@@ -384,6 +386,7 @@ internal object PoolInjector {
         return addMethodRefsImpl(
             dexBytes, refs, insnPatch, onStage,
             strings = strings, stripDebugInfo = stripDebugInfo,
+            verifyResult = verifyResult,
         )
     }
 
@@ -420,6 +423,8 @@ internal object PoolInjector {
         dexBytes: ByteArray,
         classes: List<NewClassRequest>,
         onStage: ((String) -> Unit)? = null,
+        /** 产物是否过一遍 [DexVerify] 结构自检（默认 true；0.2.8 新） */
+        verifyResult: Boolean = true,
     ): Result {
         if (classes.isEmpty()) return Result.Failed("没有要新建的类")
         // 类名必须形如 L...;（与 dex 的 type descriptor 一致）
@@ -440,6 +445,7 @@ internal object PoolInjector {
             insnPatch = null,
             onStage = onStage,
             newClasses = classes,
+            verifyResult = verifyResult,
         )
     }
 
@@ -461,6 +467,8 @@ internal object PoolInjector {
          * 指的是这个列表）。它们会被加进 string_ids，回填时按新池下标写回。
          */
         strings: List<String> = emptyList(),
+        /** 产物是否过一遍 [DexVerify] 结构自检（默认 true；0.2.8 新） */
+        verifyResult: Boolean = true,
     ): Result {
         if (classes.isEmpty() && refs.isEmpty()) return Result.Failed("没有要新建的类")
         for (c in classes) {
@@ -481,6 +489,7 @@ internal object PoolInjector {
             onStage = onStage,
             newClasses = classes,
             strings = strings,
+            verifyResult = verifyResult,
         )
     }
 
@@ -506,6 +515,8 @@ internal object PoolInjector {
          * （那是绝大多数情况下的错值）。
          */
         extraRefs: List<MethodRefRequest> = emptyList(),
+        /** 产物是否过一遍 [DexVerify] 结构自检（默认 true；0.2.8 新） */
+        verifyResult: Boolean = true,
     ): Result {
         if (addMethods.isEmpty()) return Result.Failed("没有要添加的方法")
         for (a in addMethods) {
@@ -523,6 +534,7 @@ internal object PoolInjector {
             onStage = onStage,
             addMethods = addMethods,
             strings = strings,
+            verifyResult = verifyResult,
         )
     }
 
@@ -535,6 +547,13 @@ internal object PoolInjector {
         strings: List<String> = emptyList(),
         addMethods: List<AddMethodRequest> = emptyList(),
         stripDebugInfo: Boolean = false,
+        /**
+         * 产物是否过一遍 [DexVerify] 结构自检（默认 **true**，0.2.8 新）。
+         *
+         * 判据与「为什么要有」见 `DexVerify` 的文件头 / 上面 12b' 那段注释。
+         * 关掉它的唯一理由是「调用方自己会再验一遍」——**默认别关**。
+         */
+        verifyResult: Boolean = true,
     ): Result {
         val src = DexBuffer(dexBytes)
         runCatching { validate(src) }.getOrElse {
@@ -2639,6 +2658,28 @@ internal object PoolInjector {
             val raw = out.toByteArray()
             val result = if (raw.size == finalSize) raw else raw.copyOf(finalSize)
             fixChecksums(result)
+
+            // ── 12b'. 结构自检（0.2.8 新）──
+            //
+            // ⚠️ **L3 这条路上原本完全没有自检**：`DexVerify` 只接在 L2
+            //    （`DexEdit.prependInsns`）上。但三个消费方真正跑的是 **L3**
+            //    （`PoolInjector`：池注入 + 全段重排）——
+            //    历史上「dexlib2 能读、只有 ART 拒收」的 bug（map 计数漏项、
+            //    class_def 排序、3rc 字序、outs_size）**全都在 L3**。
+            //
+            // 实测（真实样本 7259004 B）：`DexVerify.check` ~46ms
+            //   （0.2.8 优化后）；`addMethodRefs` 本身 ~350ms → 加 13%，可接受。
+            //
+            // ⚠️ 自检失败 → `Failed`（不交出坏 dex）。**不许静默返回 Ok** ——
+            //    那正是「安装包做出来才发现被拒收」的来源。
+            if (verifyResult) {
+                val v = DexVerify.check(result)
+                if (!v.clean) {
+                    return Result.Failed(
+                        "产物结构自检失败（已放弃，不交出坏 dex）：${v.problems.take(5)}"
+                    )
+                }
+            }
 
             Result.Ok(
                 dex = result,

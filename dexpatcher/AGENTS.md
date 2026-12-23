@@ -30,7 +30,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
   根 `build.gradle` 的 group/artifact 改写与关掉 signing）。
 - 上游更新：`git fetch upstream && git merge upstream/main`。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.7`（当前）+ （传递依赖）
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.8`（当前）+ （传递依赖）
   `com.zzgs219.smali:dexlib2:3.0.10`。
 
 ---
@@ -40,7 +40,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 | # | 铁律 | 违反的代价 |
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 194 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 199 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -99,7 +99,7 @@ java -cp "/tmp/dp-classes:/tmp/dp-test-classes:$STD:$DEXLIB:$JUNIT:$HAM" \
 > 缺 `kotlin-reflect` 会抛 `NoSuchMethod`。上面 4 个 `$KC:$STD:$REF:$COR:$ANN` 缺一不可。
 > `jansi` 的 `UnsatisfiedLinkError` 噪音可忽略（不影响编译）。
 
-**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **194 条** / skipped=0）：
+**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **199 条** / skipped=0）：
 
 ```bash
 cd <smali fork 根>
@@ -125,7 +125,7 @@ public void testAssumptionFailure(Failure f) { skipped++; }
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
 `java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
-把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **194 条全跑、skipped=0**（实测）
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **199 条全跑、skipped=0**（实测）
 —— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）
@@ -204,7 +204,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | **`DexPatcher.superclassOf`**（0.2.1 新） | 取类的父类描述符（「新建方法要不要补 invoke-super」用） | `FastInjector.createMethod` 内部用 |
 | **`DexEdit.prependInsns`**（0.2.4 新） | **L2 段内 memmove**：往方法开头插指令（**不动池**，比 L3 快 4~6 倍）。0.2.5 起**支持带 try**。`FastInjector.tryInject` 会先试它 | `FastInjector.tryInject` 内部用 |
 | **`DexEdit.apply(edits, policy)`**（0.2.5 新） | **事务式**统一入口：一批 edits 一次写盘，任何一条做不到 → 整批失败（原 dex 不动）。`Edit`（`PrependInsns`/`ReplaceInsns`/`ReplaceMethodBody`）+ `Policy`（`EqualLengthOnly`/`MaxIncremental`） | 尚无消费方；设计稿 §3.3 的形态 |
-| **`DexVerify.check`**（0.2.4 新） | ART 的 **12 条**结构判据自检（`check()` 不抛异常 / `require()` 抛）。#12 = **引用完整性**（每个绝对偏移必须指向 item 起点） | L2 每次产物都会自检；CI 也可单独调 |
+| **`DexVerify.check`**（0.2.4 新） | ART 的 **12 条**结构判据自检（`check()` 不抛异常 / `require()` 抛）。#12 = **引用完整性**。**0.2.8 起 L3（`PoolInjector`）的出口也会调它**（`verifyResult=true` 默认）；`PoolInjector.*` 都有该开关 | L2 + L3 每次产物都会自检；CI 也可单独调 |
 | **`DexWalk`**（0.2.4 新，internal） | 按 `map_list` 走每段 + **枚举全部绝对偏移字段** | `DexShift` / `DexVerify` 用 |
 | **`DexShift`**（0.2.4 新，internal） | `replaceItem`（插入字节 + 全量偏移补丁）/ `insertGap`（对齐补偿）/ `fixChecksums` | `DexEdit` 用 |
 | **`DexPoolLookup`**（0.2.4 新，internal） | 「这个引用在池里吗？下标多少？」（`methodIdx` / `stringIdx`） | L2 的前提判据 |

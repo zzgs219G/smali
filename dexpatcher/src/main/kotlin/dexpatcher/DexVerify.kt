@@ -54,8 +54,24 @@ object DexVerify {
     /** 一条问题。[check] 是判据编号（1..12），便于日志定位。 */
     private class Problem(val check: Int, val message: String)
 
+    /**
+     * [check] 被调了几次 —— **给测试用**（0.2.8 新）。
+     *
+     * 为什么要有它：L3（`PoolInjector`）里那句 `if (verifyResult) DexVerify.check(...)`
+     * 是「自检真的接上了」的唯一证据 —— 但**正常输入下它永远返回 clean**，
+     * 所以测试没法靠「产出坏 dex」来验证这条线（试过：`PoolInjector` 全段重排，
+     * 输入里的 map count 改坏了会被顺手修好 → 产物照样是好的）。
+     *
+     * 有了计数器，测试只要断言「调 `addMethodRefs` 之后计数 +1」就能钉住接线；
+     * 关掉 `verifyResult` 时计数不变。**产品代码不要读它**。
+     */
+    @Volatile
+    internal var checkCount: Int = 0
+        private set
+
     /** 对 [dex] 做全部 12 条结构检查。**不抛异常**（失败即 `clean = false`）。 */
     fun check(dex: ByteArray): Result {
+        checkCount++
         val problems = ArrayList<Problem>()
         fun bad(check: Int, msg: String) {
             if (problems.size < 200) problems += Problem(check, msg)
@@ -454,14 +470,24 @@ object DexVerify {
         bad: (Int, String) -> Unit,
     ) {
         // ⚠️ 共用 check() 里已经 walk 好的结果（0.2.5）：原先这里又走了一遍
-        val starts = HashMap<Int, HashSet<Int>>(items.size * 2)
-        walked.forEach { (type, w) -> starts[type] = w.starts.toHashSet() }
+        //
+        // ⚠️⚠️ **不要用 `HashSet<Int>`**（0.2.8 改）：`DexWalk.walk` 给出的 `starts` 本身就是
+        //      **升序**的 IntArray，而「起点集合」在一次 check 里要被查 ~20 万次
+        //      （string_ids 29816 + proto 10206 + class_defs 6933×4 + code_item 31058 + …）。
+        //      装进 `HashSet<Int>` 会**每个元素装箱**（偏移都 > 127 → 不是 Integer 缓存）
+        //      → 20 万次分配 + GC，实测这一项占整个 check 的 1/3（17–20ms / 46ms）。
+        //      改成「直接在升序 IntArray 上 binarySearch」→ 零分配。
+        val starts = HashMap<Int, IntArray>(items.size * 2)
+        walked.forEach { (type, w) -> starts[type] = w.starts }
 
         fun requireIn(type: Int, value: Long, what: String) {
-            val set = starts[type] ?: return          // 该段不存在 → 由别的检查项负责
-            if (value !in 0..Int.MAX_VALUE.toLong() || value.toInt() !in set) {
+            val arr = starts[type] ?: return        // 该段不存在 → 由别的检查项负责
+            // ⚠️ `value` 是 u32 读出来的 Long（可能 > Int.MAX_VALUE）→ 先判范围再转 Int
+            val ok = value in 0..Int.MAX_VALUE.toLong() &&
+                arr.binarySearch(value.toInt()) >= 0
+            if (!ok) {
                 bad(12, "$what 指向 $value，但它不是段 type=0x${type.toString(16)} 的 item 起点" +
-                    "（该段 ${set.size} 个起点）—— 偏移补丁漏改 / 指向了半路")
+                    "（该段 ${arr.size} 个起点）—— 偏移补丁漏改 / 指向了半路")
             }
         }
 
@@ -549,10 +575,10 @@ object DexVerify {
                         val o = item.offset + 4 + k * DexFormat.MAP_ITEM_WIDTH
                         val t = b.u16(o)
                         val off = b.u32(o + 8)
-                        val set = starts[t]
-                        if (set != null && off.toInt() !in set) {
+                        val arr = starts[t]
+                        if (arr != null && arr.binarySearch(off.toInt()) < 0) {
                             bad(12, "map_list[$k]（type=0x${t.toString(16)}）的 offset=$off " +
-                                "不是该段的 item 起点（${set.size} 个起点）")
+                                "不是该段的 item 起点（${arr.size} 个起点）")
                         }
                     }
                 }
