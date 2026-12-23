@@ -8,30 +8,23 @@
 
 ---
 
-## 0.0 这个目录在哪（2026-12-23 起）
+## 0.0 这个目录在哪
 
 DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`）：
+`dexpatcher/` 是那个 fork 的一个子模块。
 
-```
-<smali fork>/
-├── dexlib2/ dexlib2…       ← 上游模块（一行不改）
-├── dexpatcher/            ← 本目录（我们的 32 个 .kt + 本文档）
-│   ├── src/main/kotlin/dexpatcher/    ← 原来的 src/main/kotlin
-│   ├── src/test/kotlin/dexpatcher/
-│   ├── version.env                    ← 原来是 local-build/version.env
-│   ├── build.gradle.kts               ← Kotlin 17 + api(project(":dexlib2"))
-│   └── docs/ AGENTS.md README.md      ← 本文档等
-├── settings.gradle                    ← 唯一改过的上游文件：加 include 'dexpatcher'
-├── local-build/ci.sh                  ← 仓库根的 CNB 脚本（原来是 DexPatcher 仓库的）
-├── .cnb.yml .cnb/web_trigger.yml      ← CNB 流水线（抄自 DexPatcher 仓库）
-└── gradle-wrapper.properties          ← Gradle 8.14.9（上游是 8.5，Kotlin 2.5.0 要 ≥8.14）
-```
+**完整项目树 → [docs/项目结构.md](docs/项目结构.md)**（唯一权威的那份：
+仓库级 + 模块级 + 32 个 main 文件逐个职责 + 37 个 test 文件分类 + 数据流图 + 术语表）。
+
+三条只要记住就行：
 
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
-  根 `build.gradle` 的 group/artifact 改写与关掉 signing）。
-- 上游更新：`git fetch upstream && git merge upstream/main`。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.10`（当前）+ （传递依赖）
-  `com.zzgs219.smali:dexlib2:3.0.10`。
+  根 `build.gradle` 的 group/artifact 改写与关掉 signing、`gradle.properties` 补的几行）
+  → 上游更新：`git fetch upstream && git merge upstream/main`（冲突只在那几处）。
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.10`（当前）+ 传递依赖
+  `com.zzgs219.smali:dexlib2:3.0.10`。**版本号单一数据源 = `dexpatcher/version.env`**。
+- 三个消费方（jian_box / artifact-pipeline / Dex2C）**都已升到 0.2.10**
+  → 改公开 API 要同步它们（见 [README.md](README.md)「谁在用它」）。
 
 ---
 
@@ -246,7 +239,11 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | **ART 不查 `class_defs` 的 `class_idx` 升序** | 按 `dex_file_verifier.cc` 的 `CheckInterClassDefItem` 核过：实测样本（dex 038 / 6933 类）里 `class_idx` 有 **480 处不升序**（`androidx` 与 `android.support` 混排）却合法。ART 查的是：同 type 不重复、`superclass_idx != class_idx`、接口不含自己、**父类/接口必须先出现**（只在 **dex ≥ 037** 时查）。`PoolInjector` 注释里那句「class_idx 升序（ART 的 CheckIntraClassDefItem 逐项校验）」**是错的** |
 | **`debug_info` 是 1 字节对齐的段** | 往里插字节后，段内后面的 item 与段外后面 4 字节对齐的段**全都错位**；而 1 字节对齐段里**不许塞填充**（ART 按「起点+项数」紧密遍历）→ 只能在**段尾**补零凑 4 的倍数（`DexShift.insertGap`） |
 | **`readMutf8` 曾按字节当 char 拼** | 0.2.4 修。多字节 MUTF-8 会解成乱码 → 非 ASCII 方法名永远匹配不上（`codeHeader` 返回 null → 报「找不到方法」）。实测样本有 `...->l֡(ILandroid/os/Bundle;)V`。**读字符串一律用 `Mutf8Codec.readOne`** |
-| **L2 的前置条件** | ① 要调的方法**已在池里**（L2 不动池）② ~~`tries_size == 0`~~ → **0.2.5 起支持带 try**（`start_addr`/`insn_count`/handler 的 `addr` 全 `+prefix.size`；`type_idx` 不动）③ 平移量不让 `code_off` 的 uleb128 变长 ④ 非 `replaceBody`。任一不满足 → `NotApplicable` → 回落 L3，**原因必须写进 note**（不许静默降级） |
+| **L2 的前置条件** | ① 要调的方法**已在池里**（L2 不动池）② 平移量不让 `code_off` 的 uleb128 变长 ③ ~~带 try 不行~~ → **0.2.5 起支持** ④ ~~`replaceBody` 不行~~ → **0.2.7 起支持**（`DexShift` 能处理负 Δ）。任一不满足 → `NotApplicable` → 回落 L3，**原因必须写进 note**（不许静默降级） |
+| **`addrMap` 初值必须是 -1**（不是 0） | 0 与「新位置 0」冲突 —— `BranchOffsetRemapper` 靠 `< 0` 判「目标不在指令边界」（那时必须**报错**，不是静默回退） |
+| **`addrMap[ii]` 要记在「插 beforeRet **之前**」** | 刻意语义：指向 `return-void` 的分支应落在**插入块的开头**（否则那条返回路径绕过注入）。改成「插完再记」→ `InsertBeforeReturnTest` 立刻红（catch 地址 5→8 变 5→11） |
+| **样本放 `$TMPDIR`** | Termux = `$PREFIX/tmp`；GitHub runner = `/tmp`。**`/tmp` 在 Android 上不可写**（Permission denied）。测试按 `-Dsample.dir=` → `java.io.tmpdir` → `user.home` → 仓库根 `tmp/` 找 |
+| **测不了 `.cnb.yml` 的语法**（本机） | 只能等云端。**查云端状态用 `GET https://api.cnb.cool/zzgs219/smali/-/build/status/<sn>`** —— `/build/logs/<sn>`、`/build/<sn>`、`/build/list` 一律 `{"errcode":5,"errmsg":"Resource not found."}`（2026-12-30 实测 `success`） |
 
 ---
 
@@ -288,26 +285,33 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 
 ## 5. 文档规矩
 
-- `dexpatcher/docs/待办.md`：**交接文档** —— **只记还没做的**（下一步 / 卡点）—— 先读这份。
-- `dexpatcher/docs/历史变更.md`：**版本史 / 已做的 / 实测数据 / 消费方状态 / 手工链**。
-- `dexpatcher/docs/报错历史.md`：**踩过的坑**（别再踩）—— 本文 §2.2 的完整版。
-- `dexpatcher/docs/架构文档.md`：架构 + 缺陷审核 + 分级设计方案（L0–L4）。
-- `dexpatcher/docs/流程文档.md`：项目树、构建/测试/发布流程。
-- `dexpatcher/docs/发布流程.md`：发布每一步。
+**七份文档，各记各的 —— 写新东西时选对文件**：
 
-> ⚠️ **2026-12-23 拆分**：`待办.md` 原来 727 行（待办 + 已做 + 测试数据 + 踩坑混在一起）。
-> 拆成三份：待办（未做）/ 历史变更（已做）/ 报错历史（坑）。
-> **写新东西时选对文件** —— 「已做的」别往 `待办.md` 里塞。
+| 文件 | 记什么 | 什么时候读它 |
+|---|---|---|
+| `docs/项目结构.md` | **唯一的项目树**（仓库级 + 模块级 + 文件职责）+ 数据流图 + 术语表 | 想知道「某个文件在哪 / 干什么」 |
+| **`AGENTS.md`**（本文） | 契约：八条铁律、验证方法、ART 约束、发布纪律 | **动手前** |
+| `docs/流程文档.md` | 怎么构建 / 测试 / 发布 / 看云端流水线 | 要跑命令 |
+| `docs/架构文档.md` | 分层架构 + 数据流 + 设计取舍（§3.3 的 L0–L4 设计稿） | 要改设计 |
+| `docs/历史变更.md` | 版本史 / 已做的 / 实测数据 / 消费方状态 | 想知道「为什么这样 / 什么时候做的」 |
+| `docs/报错历史.md` | 踩过的坑（别再踩）—— 本文 §2.2 的完整版 | 踩到怪事时先搜它 |
+| `docs/发布流程.md` | 发布每一步：坐标、入口、验证、下游接入 | 要发布 |
+
+- **`docs/待办.md` 已删除**（2026-12-30）—— 代码侧待办清空，剩下的只是两条「要人去网页点」
+  的操作（见 §6）。**别再新建「待办」文件**：真要记未做的，写在
+  `docs/历史变更.md` 的「未做的」小节（那里有上下文）。
 - **数字标注来源**：实测的写"实测 + 命令"，估算的写"未实测"。
-  「L2 快 5–10 倍」在文档里标的是**未实测**，别改成确定值。
-- 改完代码同步改文档（尤其"能力边界"表）。
+- 改完代码同步改文档（尤其文件职责表 / 能力表）。
+- ⚠️ **别把「变迁史 / 搬迁记录」写进 `架构文档.md`** —— 那份讲**现在**怎么设计；
+  「以前是什么样、什么时候改的」一律放 `docs/历史变更.md`。
+  （以前架构文档开头堆了一大坨「2026-12-23 的变更…」，读的人第一眼全是历史噪音。）
 
 ---
 
 ## 6. 未完成的（2026-12-30 更新）
 
-**详见 `dexpatcher/docs/待办.md`**（下一步）+ `docs/历史变更.md`（已做）。
-**2026-12-30：代码侧的待办已清空** —— 只剩两条「要人去网页点」的。
+**2026-12-30：代码侧待办已清空**（`docs/待办.md` 已删）。
+**只剩两条「要人去网页点」的**（见文末）。已做的一切在 `docs/历史变更.md`。
 
 历史摘要（都已 ✅ —— 留着是为了查「什么时候做的」）：
 
@@ -326,5 +330,10 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | **`DexEdit.apply` 事务式入口** | ✅ **0.2.5** |
 | GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
 
-还剩什么（都不是代码问题）：`.cnb.yml` 云端已确认跑绿（2026-12-30）；
-老 DexPatcher 远端仓库要不要 archived（要你在网页点，**建议归档**）。
+**还剩两条（都不是代码问题，且只能人去网页点）**：
+
+1. 老 **DexPatcher 独立仓库**（GitHub `zzgs219G/DexPatcher` + CNB `cnb.cool/zzgs219/DexPatcher`）
+   要不要 **archived**。2026-12-30 核实：两个都还在、都不是 archived。**建议归档**
+   （否则有人照旧 README 用旧坐标 `com.zzgs219:dexpatcher` 装到 0.1.9，缺 0.2.x 全部修复）。
+2. **`com.zzgs219:probe-scope-test:0.0.1`** 假包（早年测令牌时误写进 maven-libs 的，
+   令牌没有 delete 权限）—— 用户说有空自己删，**不跟踪**。

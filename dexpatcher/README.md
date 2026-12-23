@@ -54,6 +54,23 @@ Gradle 会经 **pom 的传递依赖** 自动拉来 `com.zzgs219.smali:dexlib2:3.
 
 **一模块一制品**：不要试图把 dexlib2 的 class 打进 dexpatcher 的 jar（试过，已撤回）。
 
+### 谁在用它（**改公开 API 就要同步这三个**）
+
+| 消费方 | 怎么用本库 | 在哪 |
+|---|---|---|
+| **jian_box**（Android App） | Gradle `api(libs.dexpatcher)`，坐标 `com.zzgs219.smali:dexpatcher:0.2.10` | `~/克隆仓库x/jian_box/gradle/libs.versions.toml` |
+| **artifact-pipeline**（APK 加固流水线） | `tools/dexpatcher.jar` 直接放 jar + Python + Java 桥（`ProtectBridge.java`） | `~/克隆仓库x/artifact-pipeline/tools/` |
+| **Dex2C** | 同上（`tools/dexpatcher.jar` + `d2cbridge/Main.java`） | `~/克隆仓库x/Dex2C/tools/` |
+
+⚠️ **改了公开 API → 三个都要跟着改**（0.2.2 删 `DexCallInjector` 就是例子：
+jian_box 71 处 / artifact-pipeline 1 处 / Dex2C 3 处）。
+⚠️ **给公开 API 加「带默认值的参数」= Java 侧 breaking** → 必须 `@JvmOverloads`
+（这个坑踩过 2 次：0.2.1 的 `InsnPatch`、0.2.8 的 `addMethodRefs`）→ 加完**先拿消费方
+Java 桥编一遍**再发布（`javac -cp tools/dexpatcher.jar … ProtectBridge.java`）。
+`ApiJavaCompatTest` 用反射守着这一点。
+⚠️ jian_box **本机不能跑 gradle**（AGENTS 规定，会杀后台）→ 只能
+`sh .cnb/scripts/static-check.sh`（它查不出类型错）→ 编译交给 GitHub PR 门禁。
+
 ## 与上游构建的差异（除根 build.gradle 外都在本目录内自我封闭）
 
 | 项 | 上游 | 本模块 |
@@ -103,11 +120,11 @@ CNB_PUBLISH=1 bash local-build/ci.sh publish     # 需 CNB_TOKEN
 | 文档 | 内容 |
 |---|---|
 | [AGENTS.md](AGENTS.md) | **给 AI/维护者的铁律**（改代码前先读）：验证、ART 约束、发布纪律 |
-| [docs/待办.md](docs/待办.md) | **交接文档** —— 只记**还没做的**（下一步 / 卡点） |
-| [docs/历史变更.md](docs/历史变更.md) | 版本史 / 已做的 / 实测数据 / 消费方状态 / 手工链 |
+| [docs/项目结构.md](docs/项目结构.md) | **唯一权威的项目树**（仓库级+模块级+文件职责）+ 数据流图 + 术语表 |
+| [docs/历史变更.md](docs/历史变更.md) | 版本史 / 已做的 / 实测数据 / 消费方状态 / 手工链 / **未做的（只剩两条网页操作）** |
 | [docs/报错历史.md](docs/报错历史.md) | 踩过的坑（别再踩） |
-| [docs/流程文档.md](docs/流程文档.md) | 项目树、构建/测试/发布流程 |
-| [docs/架构文档.md](docs/架构文档.md) | 分层架构 + 增量写法审核 + 完整设计方案（L0–L4） |
+| [docs/流程文档.md](docs/流程文档.md) | 怎么构建 / 测试 / 发布 / 看云端流水线 |
+| [docs/架构文档.md](docs/架构文档.md) | 分层架构 + 数据流 + §3.3 的 L0–L4 设计稿（写于 2026-12-20，**当历史读**） |
 | [docs/发布流程.md](docs/发布流程.md) | 制品坐标、发布入口、发布后验证、下游接入、常见问题 |
 
 ## 已知限制 / 约定（移植后原样保留）
