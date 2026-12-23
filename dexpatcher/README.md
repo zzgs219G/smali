@@ -23,7 +23,10 @@ code_item / class_data_item（或重建索引段）→ 原位改几个 4 字节�
 | `DexClassBuilder.Method(tries=...)` | 新方法带 try/catch（0.1.9） |
 | `PoolInjector.addMethodRefs(..., stripDebugInfo)` | 池注入 + 剥 debug_info |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（支持带 try） |
-| `DexEdit.replaceInsns` | 等长改写指令 |
+| `DexEdit.replaceInsns` | 等长改写指令（**L0/L1**：等长或更短，零偏移变化） |
+| `DexEdit.prependInsns` | **L2**：段内 memmove 往方法开头插指令（**不动池**，比 L3 快 4~6 倍；0.2.5 起支持带 try、0.2.7 起支持负 Δ） |
+| `DexEdit.apply(edits, policy)` | **事务式**统一入口：一批 edits 一次写盘，任一失败整批失败（0.2.5） |
+| `DexVerify.check` | **结构自检**（ART 的 12 条判据）。0.2.4 起 L2 调、0.2.8 起 L3 调、0.2.10 起 L0/L1 与 `MarkNative` 也调 |
 
 ## 怎么引（消费方）
 
@@ -36,7 +39,7 @@ maven {
 
 // build.gradle.kts
 dependencies {
-    implementation("com.zzgs219.smali:dexpatcher:0.2.0")
+    implementation("com.zzgs219.smali:dexpatcher:0.2.10")
 }
 ```
 
@@ -46,8 +49,8 @@ Gradle 会经 **pom 的传递依赖** 自动拉来 `com.zzgs219.smali:dexlib2:3.
 
 | 制品 | 坐标 | 内容 |
 |---|---|---|
-| dexpatcher | `com.zzgs219.smali:dexpatcher:0.2.0` | 116 class |
-| dexlib2 | `com.zzgs219.smali:dexlib2:3.0.10` | 985 class（同仓 `dexlib2/` 源码编的） |
+| dexpatcher | `com.zzgs219.smali:dexpatcher:0.2.10` | 150 class（含内部类，33 个顶层） |
+| dexlib2 | `com.zzgs219.smali:dexlib2:3.0.10` | 992 class（同仓 `dexlib2/` 源码编的） |
 
 **一模块一制品**：不要试图把 dexlib2 的 class 打进 dexpatcher 的 jar（试过，已撤回）。
 

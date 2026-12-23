@@ -112,7 +112,7 @@ cd <smali fork 根>
 ### 1.2 别被 `OK (N tests)` 骗（**实测踩过**）
 
 ```bash
-java ... org.junit.runner.JUnitCore <类...>    # 打印 OK (102 tests)
+java ... org.junit.runner.JUnitCore <类...>    # 打印 OK (205 tests)
 ```
 这**不代表**都跑了：`assumeTrue` 的失败在 JUnitCore 里仍是 `OK`。
 
@@ -121,7 +121,7 @@ java ... org.junit.runner.JUnitCore <类...>    # 打印 OK (102 tests)
 ```java
 public void testAssumptionFailure(Failure f) { skipped++; }
 ```
-`started=102 skipped=13 failed=0` —— 这才是真相（13 条依赖 `i.apk` 等外部样本，
+`started=205 skipped=13 failed=0` —— 这才是真相（13 条依赖 `i.apk` 等外部样本，
 样本不在 → 跳过）。**新增的测试不许再依赖外部样本**（用 `SynthDex.host()` 合成）。
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
@@ -195,7 +195,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | `DexClassBuilder.addMethodsToClasses` | 给**已存在**的类加方法（如 `<clinit>`） | → artifact-pipeline（mark-native 用） |
 | `DexClassBuilder.Method(tries=...)` | **新方法带 try/catch**（0.1.9） | → artifact-pipeline（注入类可合进大 dex） |
 | `PoolInjector.addMethodRefs(..., stripDebugInfo=true)` | **剥掉全部 debug_info** | → artifact-pipeline（`-s` 模式 `--no-debug-info` 不生效） |
-| `DexEdit.replaceInsns` | 等长改写指令（不改长度） | （少用） |
+| `DexEdit.replaceInsns` | 等长改写指令（**L0/L1**，不改长度）—— **0.2.10 起也过 `DexVerify`** | （少用） |
 | `PoolInjector.InsnPatch.insertBeforeReturn` | 每个 `return-void` 前插指令 + `registers_size`+1（**支持带 try**） | → artifact-pipeline 第③层 |
 | `RegisterRenumber`（internal） | `registers_size`+1 后的寄存器重编号 | 上面那条用 |
 | **`FastInjector.Spec`**（0.2.2 搬来） | 一次注入的规格（ownerType/methodName/methodSignature/calls/replaceBody） | 三个消费方都传它 |
@@ -205,7 +205,7 @@ dex 文件被 ART 校验，违反以下任一条**产物能被 dexlib2 读、结
 | **`DexPatcher.superclassOf`**（0.2.1 新） | 取类的父类描述符（「新建方法要不要补 invoke-super」用） | `FastInjector.createMethod` 内部用 |
 | **`DexEdit.prependInsns`**（0.2.4 新） | **L2 段内 memmove**：往方法开头插指令（**不动池**，比 L3 快 4~6 倍）。0.2.5 起**支持带 try**。`FastInjector.tryInject` 会先试它 | `FastInjector.tryInject` 内部用 |
 | **`DexEdit.apply(edits, policy)`**（0.2.5 新） | **事务式**统一入口：一批 edits 一次写盘，任何一条做不到 → 整批失败（原 dex 不动）。`Edit`（`PrependInsns`/`ReplaceInsns`/`ReplaceMethodBody`）+ `Policy`（`EqualLengthOnly`/`MaxIncremental`） | 尚无消费方；设计稿 §3.3 的形态 |
-| **`DexVerify.check`**（0.2.4 新） | ART 的 **12 条**结构判据自检（`check()` 不抛异常 / `require()` 抛）。#12 = **引用完整性**。**0.2.8 起 L3（`PoolInjector`）的出口也会调它**（`verifyResult=true` 默认）；`PoolInjector.*` 都有该开关 | L2 + L3 每次产物都会自检；CI 也可单独调 |
+| **`DexVerify.check`**（0.2.4 新） | ART 的 **12 条**结构判据自检（`check()` 不抛异常 / `require()` 抛）。#12 = **引用完整性**。**三条写路径都调它**：L2（0.2.4）/ L3 `PoolInjector`（0.2.8，`verifyResult=true` 默认，4 个入口都有该开关）/ `DexEdit.replaceInsns` 与 `MarkNative`（0.2.10） | 每次产物都会自检；CI 也可单独调 |
 | **`DexWalk`**（0.2.4 新，internal） | 按 `map_list` 走每段 + **枚举全部绝对偏移字段** | `DexShift` / `DexVerify` 用 |
 | **`DexShift`**（0.2.4 新，internal） | `replaceItem`（插入字节 + 全量偏移补丁）/ `insertGap`（对齐补偿）/ `fixChecksums` | `DexEdit` 用 |
 | **`DexPoolLookup`**（0.2.4 新，internal） | 「这个引用在池里吗？下标多少？」（`methodIdx` / `stringIdx`） | L2 的前提判据 |
@@ -304,19 +304,27 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 
 ---
 
-## 6. 未完成的（2026-12-23 更新）
+## 6. 未完成的（2026-12-30 更新）
 
-**详见 `dexpatcher/docs/待办.md`**（下一步）+ `docs/历史变更.md`（已做）。摘要：
+**详见 `dexpatcher/docs/待办.md`**（下一步）+ `docs/历史变更.md`（已做）。
+**2026-12-30：代码侧的待办已清空** —— 只剩两条「要人去网页点」的。
+
+历史摘要（都已 ✅ —— 留着是为了查「什么时候做的」）：
 
 | 项 | 状态 |
 |---|---|
 | Dex2C 接字节层 | ✅ 已接（整条链 45.8s → 13.9s） |
-| `InsnPatch` 的 string_idx 回填 | ✅ 0.1.5（`newInsnsStringIdxWords/Refs` + `addMethodRefs(strings=)`） |
+| `InsnPatch` 的 string_idx 回填 | ✅ 0.1.5 |
 | `FastInjector.tryInjectLoadLibrary` | ✅ 0.1.5（第①层的公开入口） |
-| try/catch 支持 | ✅ 0.1.5（`insertBeforeReturn` 与头插都按指令序号平移 try 区间） |
-| `insertBeforeReturn` 真实 dex 验证 | ✅ 已验（8 个 try 的 `xiApplication.onCreate`，1.24s） |
-| **artifact-pipeline 接字节层** | ✅ 已接（`4cf43f2` + 后续修复）：STEP5 走字节层，CI 端到端已跑通 |
-| **并入 smali fork（0.2.0）** | ✅ 已做：`zzgs219G/smali` 的 `dexpatcher/` 模块，制品 `com.zzgs219.smali:dexpatcher:0.2.0` + `com.zzgs219.smali:dexlib2:3.0.10` |
-| **三个消费方切到 0.2.0** | ✅ jian_box(`479e49d8`) / artifact-pipeline(`00eadbe`) / Dex2C(`3154f46`) |
-| L0/L1/L2 分级增量（架构文档 §3.3） | ❌ 只设计，没实现；现在跑的是 `PoolInjector` 全段重排 |
-| GitHub Packages 发布 | ❌ workflow 已配，缺 `write:packages` token |
+| try/catch 支持 | ✅ 0.1.5 |
+| artifact-pipeline 接字节层 | ✅ `4cf43f2` 起：STEP5 走字节层 |
+| 并入 smali fork（0.2.0） | ✅ 坐标 `com.zzgs219.smali:dexpatcher` + `:dexlib2:3.0.10` |
+| 三个消费方切换 | ✅（现在都在 **0.2.10**） |
+| **L0/L1/L2 分级增量（§3.3）** | ✅ **0.2.4 → 0.2.7**（L2 段内 memmove；带 try、负 Δ 都支持） |
+| **结构自检（`DexVerify` 12 条）** | ✅ **0.2.4**（L2）→ **0.2.8**（L3）→ **0.2.10**（L0/L1 + `MarkNative`） |
+| **payload 伪指令（`31t`）** | ✅ **0.2.6** |
+| **`DexEdit.apply` 事务式入口** | ✅ **0.2.5** |
+| GitHub Packages 发布 | ⏸ **暂不做**（用户 2026-12-23 决定） |
+
+还剩什么（都不是代码问题）：`.cnb.yml` 云端已确认跑绿（2026-12-30）；
+老 DexPatcher 远端仓库要不要 archived（要你在网页点，**建议归档**）。
