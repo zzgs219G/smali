@@ -183,7 +183,14 @@ internal object PoolInjector {
      * @param methodSig     方法签名
      * @param newInsns      新的指令序列（16 位字）。传 null 表示不改指令。
      */
-    data class InsnPatch(
+    // ⚠️ `@JvmOverloads` 不能删（2026-12-23 加）：
+    //    0.2.1 给这个 data class 加了第 11 个参数 `replaceBody` —— Java 侧
+    //    原来写全 10 个位置参数的调用（artifact-pipeline 的 ProtectBridge.java、
+    //    Dex2C 的 d2cbridge/Main.java）就编不过了（实测报
+    //      `constructor InsnPatch in class InsnPatch cannot be applied to given types`
+    //      `required: String,...,List,List,boolean  found: ...,null,null`）。
+    //    加 @JvmOverloads 会为「后缀带默认值的参数」逐个生成重载 → 10 参那个回来了。
+    data class InsnPatch @JvmOverloads constructor(
         val classType: String,
         val methodName: String,
         val methodSig: String,
