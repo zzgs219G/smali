@@ -257,6 +257,17 @@ object DexEdit {
         if (outs != oldOuts) writeU16(out, codeOff + DexFormat.CI_OUTS_SIZE, outs)
         DexShift.fixChecksums(out)
 
+        // ⚠️ **L0/L1 也要过结构自检**（0.2.10 补）：
+        //    这条路径「不移动任何偏移」看起来最安全，但它改的是 `insns` 与 `outs_size`
+        //    —— 改坏了同样是「dexlib2 能读、只有 ART 拒收」（例如 `outs_size` 写小了）。
+        //    此前只有 L2 那条路（`prependInsns`）调了 `DexVerify`，L0/L1 漏了。
+        val v = DexVerify.check(out)
+        if (!v.clean) {
+            return Result.NotApplicable(
+                "L0/L1 产物结构自检失败（已放弃，不交出坏 dex）：${v.problems.take(3)}"
+            )
+        }
+
         val pad = oldCount - newInsns.size
         val level = if (pad == 0) "L0" else "L1"
         return Result.Ok(

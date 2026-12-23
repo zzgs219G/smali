@@ -264,6 +264,17 @@ object MarkNative {
         result[0x0A] = ((sum ushr 16) and 0xFF).toByte()
         result[0x0B] = ((sum ushr 24) and 0xFF).toByte()
 
+        // ⚠️ 结构自检（0.2.10 补）：`MarkNative` 是**第三条写路径**（另两条：
+        //    `PoolInjector` 0.2.8 接、`DexEdit` 0.2.4 接）。它改的是
+        //    `access_flags |= 0x100` + `code_off = 0`，并重排 class_data 段 ——
+        //    改坏了同样是「dexlib2 能读、只有 ART 拒收」。
+        val v = DexVerify.check(result)
+        if (!v.clean) {
+            return Result.Failed(
+                "标 native 后结构自检失败（已放弃，不交出坏 dex）：${v.problems.take(5)}"
+            )
+        }
+
         return Result.Ok(
             dex = result,
             markedCount = marked,

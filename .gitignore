@@ -16,3 +16,7 @@
 
 # 根工程构建产物（problems report 等）
 /build
+
+# Kotlin Gradle 插件的会话目录（构建产物）
+/kotlin
+/.kotlin

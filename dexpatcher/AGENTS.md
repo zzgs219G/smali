@@ -30,7 +30,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
   根 `build.gradle` 的 group/artifact 改写与关掉 signing）。
 - 上游更新：`git fetch upstream && git merge upstream/main`。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.9`（当前）+ （传递依赖）
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.10`（当前）+ （传递依赖）
   `com.zzgs219.smali:dexlib2:3.0.10`。
 
 ---
@@ -41,7 +41,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
 | 1b | **给公开 API 加「带默认值的参数」= Java 侧 breaking** → 必须加 `@JvmOverloads`，并**先拿消费方 Java 桥编一遍**（§2.2 第一条） | 同一个坑踩过 2 次（0.2.1 的 `InsnPatch`、0.2.8 的 `addMethodRefs`）→ 各发了一个补丁版（0.2.3 / 0.2.9） |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 204 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 205 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -100,7 +100,7 @@ java -cp "/tmp/dp-classes:/tmp/dp-test-classes:$STD:$DEXLIB:$JUNIT:$HAM" \
 > 缺 `kotlin-reflect` 会抛 `NoSuchMethod`。上面 4 个 `$KC:$STD:$REF:$COR:$ANN` 缺一不可。
 > `jansi` 的 `UnsatisfiedLinkError` 噪音可忽略（不影响编译）。
 
-**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **204 条** / skipped=0）：
+**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **205 条** / skipped=0）：
 
 ```bash
 cd <smali fork 根>
@@ -126,7 +126,7 @@ public void testAssumptionFailure(Failure f) { skipped++; }
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
 `java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
-把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **204 条全跑、skipped=0**（实测）
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **205 条全跑、skipped=0**（实测）
 —— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）

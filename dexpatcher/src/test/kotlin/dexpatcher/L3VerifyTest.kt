@@ -169,6 +169,35 @@ class L3VerifyTest {
     }
 
     @Test
+    fun `另外两条写路径也接了自检（DexEdit L0 L1 与 MarkNative）`() {
+        // 0.2.10 补齐：整个库有**三条**写路径 ——
+        //   ① PoolInjector（L3）      0.2.8 接
+        //   ② DexEdit（L0/L1/L2）     0.2.4 接 L2，0.2.10 补 L0/L1
+        //   ③ MarkNative              0.2.10 接
+        // 判据同 L3：用 checkCount 计数器（正常输入下自检永远 clean）。
+        val dex = SynthDex.host()
+
+        // ② DexEdit.replaceInsns（L0）：等长改写
+        val before = DexVerify.checkCount
+        val l0 = DexEdit.replaceInsns(dex, "Lt/Host;", "run", "()V", shortArrayOf(0x0e, 0x0e, 0x0e, 0x0e))
+        assertTrue("L0 应成功：$l0", l0 is DexEdit.Result.Ok)
+        assertEquals("replaceInsns（L0/L1）也要自检", before + 1, DexVerify.checkCount)
+
+        // ③ MarkNative（在真实 dex 上 —— 合成 dex 里没有可标的非构造器方法）
+        val real = loadSampleDex()
+        val before2 = DexVerify.checkCount
+        val mn = MarkNative.mark(
+            real, listOf(Triple("Lcom/xixin/box/xiApplication;", "onCreate", "()V")),
+        )
+        assertTrue("MarkNative 应成功：$mn", mn is MarkNative.Result.Ok)
+        assertEquals("MarkNative 也要自检", before2 + 1, DexVerify.checkCount)
+        assertEquals(
+            "MarkNative 产物应过自检",
+            emptyList<String>(), DexVerify.check((mn as MarkNative.Result.Ok).dex).problems,
+        )
+    }
+
+    @Test
     fun `真实 dex 上 L3 注入后自检通过（不误报）`() {
         val dex = loadSampleDex()
         val r = FastInjector.tryInject(
