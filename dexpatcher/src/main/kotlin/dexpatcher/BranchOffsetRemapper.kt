@@ -27,6 +27,9 @@ import com.android.tools.smali.dexlib2.Opcodes
  * | 21t (if-*) | 2 | 字 1（int16） |
  * | 22t (if-*) | 2 | 字 1（int16） |
  * | 31t (switch / fill-array-data) | 3 | 字 1+2（int32） |
+ * | packed-switch-payload | 2+n*2 | 首字 `0x0100 \| n<<16`；字 2 是 first_key；字 3.. 是 n 个 **int32 target** |
+ * | sparse-switch-payload | 2+2n*2 | 首字 `0x0200 \| n<<16`；字 2..n+1 是 key；字 n+2.. 是 n 个 **int32 target** |
+ * | array-payload | 4+… | 首字 `0x0300 \| width<<16`；字 2 是 size；之后是数据（**没有偏移**） |
  *
  * ⚠️ **不许自己硬编码 opcode 表** —— 用 dexlib2 的 `Opcodes.getOpcodeByValue(op)`
  * 拿 `Format`（`RegisterRenumber` / `TryBlockRemapper` 都是这种写法；
@@ -35,8 +38,18 @@ import com.android.tools.smali.dexlib2.Opcodes
  * ⚠️ **offset 的单位是「字（code unit）」，不是「指令条数」** —— 一阶常见错。
  *
  * ⚠️ **目标不落在指令边界 → 必须报错（不许静默回退）** —— 那是
- * 「结构错了但 dex 能读」的源头。payload 伪指令不在指令边界上（它们由
- * `fill-array-data` / `switch` 的 offset 指向），本实现遇到就如实 Failed。
+ * 「结构错了但 dex 能读」的源头。
+ *
+ * ── payload 伪指令（0.2.6 新）──
+ * payload **不是指令**（它不在指令流里按指令边界走），而是由 `31t` 的 offset
+ * 指向的一块数据。所以：
+ * 1. **解码时**遇到 payload 不能报错 —— 按 payload 格式算出它的长度**跳过**；
+ * 2. **payload 里的 target 也是偏移**（相对 `31t` 那条指令，不是相对 payload！）
+ *    → 插入指令之后它们**同样要重算**（不重算 = switch 跳到错的分支）；
+ * 3. `31t` 自身的 offset 指向 payload → payload 的位置也要从 addrMap 里查。
+ *
+ * 实测（真实样本 31058 个方法）：**2158 个（6.9%）含 31t**（2791 条）。
+ * 0.2.5 之前这 6.9% 的方法一律 `Failed` → 只能走 L3（全段重排，慢几十倍）。
  */
 internal object BranchOffsetRemapper {
 
@@ -58,17 +71,31 @@ internal object BranchOffsetRemapper {
             if (n >= 0) inv[n] = old
         }
 
+        // 第一遍：走指令流，收集 31t（switch / fill-array-data）指向的 payload 位置
+        // —— payload 里也有偏移，要在第二遍里一起改
+        val switches = ArrayList<SwitchRef>()
+
         var p = 0
         while (p < built.size) {
             val u0 = built[p].toInt() and 0xFFFF
-            val op = u0 and 0xFF
-            val fmt = ops.getOpcodeByValue(op)?.format
+            // ⚠️ payload 要按**整字**查（0x0100 的低 8 位是 0x00 = nop）→ 用 opcodeAt
+            val fmt = DexOpcodes.opcodeAt(ops, u0)?.format
             val w = fmt?.size?.div(2) ?: -1
-            if (fmt == null || w <= 0) {
-                // payload 伪指令（format.size = -1）等：不是指令边界 → 如实报错。
-                // ⚠️ 不去「猜」它多大 —— 猜错的表现就是整条指令流错位。
-                return "指令流 @$p 的 opcode 0x${op.toString(16)} 无法按指令边界解码" +
-                    "（${fmt?.name ?: "未知"}）—— switch/fill-array-data 的 payload 未支持"
+            if (fmt == null) {
+                return "指令流 @$p 的字 0x${u0.toString(16)} 不是可识别的 opcode/payload"
+            }
+            if (w <= 0) {
+                // payload 伪指令（format.size = -1）→ 按格式算出长度**跳过**
+                // （不再是「解码中断」——0.2.6 起支持）
+                val plen = payloadLength(built, p, fmt)
+                    ?: return "指令流 @$p 的 ${fmt.name} 长度算不出来（首字 0x${
+                        "%04x".format(u0)
+                    }）"
+                if (p + plen > built.size) {
+                    return "指令流 @$p (${fmt.name}) 长度 $plen 越界（只剩 ${built.size - p} 字）"
+                }
+                p += plen
+                continue
             }
             if (p + w > built.size) return "指令流 @$p (${fmt.name}) 宽度越界：$w"
 
@@ -77,12 +104,171 @@ internal object BranchOffsetRemapper {
                 // ⚠️ **不能**只在 `oldPos != p` 时才重算 —— 一条分支自己没挪位
                 //    （比如它插在插入点**之前**），但它的**目标**在插入点之后
                 //    → 目标挪了 → offset 必须变大。
+                //
+                // ⚠️ 31t 要**先**把旧 offset 读出来（`fixOne` 会**就地改写**它！
+                //    先调 fixOne 再读的话，读到的是**新**值 → oldTarget = oldPos + 新值
+                //    → 算出个荒唐的 payload 位置（实测 0+8=11，报「不在指令边界」）。
+                val oldPayloadTarget: Int = if (fmt == com.android.tools.smali.dexlib2.Format.Format31t) {
+                    oldPos + readInt32(built, p + 1)
+                } else -1
                 val err = fixOne(built, p, oldPos, fmt, addrMap)
                 if (err != null) return err
+                // 31t 还需把「它指向的 payload 里的 target」一起重算
+                if (oldPayloadTarget >= 0) {
+                    val newTarget = if (oldPayloadTarget in addrMap.indices) addrMap[oldPayloadTarget] else -1
+                    if (newTarget < 0) {
+                        return "31t @$oldPos 指向的 payload（旧字 $oldPayloadTarget）不在指令边界" +
+                            "（addrMap[$oldPayloadTarget] = ${if (oldPayloadTarget in addrMap.indices) addrMap[oldPayloadTarget] else "越界"}）"
+                    }
+                    switches += SwitchRef(p, newTarget, u0, oldPos)
+                }
             }
             p += w
         }
+
+        // 第二遍：改 payload 里的 target（**相对 31t 那条指令**，不是相对 payload）
+        //
+        // ⚠️ payload 里的 target 是「相对 31t 那条指令」的 int32 有符号偏移。
+        //    插入之后：旧 31t → 新 31t（已知：sw.insnAt），旧目标 → 新目标（要查 addrMap）。
+        //    ⚠️ payload 本身**不在 addrMap 里**（它不是指令边界），
+        //       但它的每个 target 指向的是**指令边界** → 用 addrMap 查得到。
+        for (sw in switches) {
+            val err = fixPayloadTargets(built, sw, ops, addrMap, inv[sw.insnAt] ?: -1)
+            if (err != null) return err
+        }
         return null
+    }
+
+    /**
+     * 一条 31t 记录。
+     *
+     * @param insnAt   31t 那条指令在**新**指令流里的位置
+     * @param payloadAt 它指向的 payload 在**新**指令流里的位置
+     * @param oldInsn  那条 31t 在**旧**指令流里的位置（算旧 target 用）；-1 = 查不到
+     */
+    private class SwitchRef(val insnAt: Int, val payloadAt: Int, val opcode: Int, val oldInsn: Int)
+
+    /**
+     * 改一个 payload 里的所有 target。
+     *
+     * ⚠️ **payload 里的 target 是相对 `31t` 那条指令的**（不是相对 payload 自己）——
+     * 照 dex 格式规范：`packed-switch-payload` 与 `sparse-switch-payload` 的 target
+     * 都是「populated switch → 相对 switch 指令的 32 位有符号偏移」。
+     * 写成「相对 payload」的话 switch 会跳到错的分支（**dex 合法、dexlib2 能读**）。
+     *
+     * 换算：`旧目标 = 旧 31t + 旧值` → `新目标 = addrMap[旧目标]` → `新值 = 新目标 − 新 31t`。
+     */
+    private fun fixPayloadTargets(
+        built: ShortArray,
+        sw: SwitchRef,
+        ops: Opcodes,
+        addrMap: IntArray,
+        oldInsnAt: Int,
+    ): String? {
+        val u0 = built[sw.payloadAt].toInt() and 0xFFFF
+        // ⚠️ ident 是**整个字**（0x0100 / 0x0200 / 0x0300 —— `Opcodes.getOpcodeByValue` 就是这么认的），
+        //    size 在**下一个字**。第一版按「ident 在低 8 位、size 在高 16 位」写，
+        //    size 恒为 0 → target 一个都没改（dex 合法、dexlib2 能读、switch 跳错）。
+        val ident = u0
+        val size = built[sw.payloadAt + 1].toInt() and 0xFFFF
+        // payload 各项数值本身不需要重算（它们不是指针），只有 **targets** 是偏移
+        return when (ident) {
+            // packed-switch-payload：
+            //   字 0 = 0x0100、字 1 = size、字 2-3 = first_key(int32)、字 4.. = size 个 target（2 字/项）
+            0x0100 -> fixTargets(built, sw, size, sw.payloadAt + 4, "packed-switch-payload", addrMap, oldInsnAt)
+            // sparse-switch-payload：
+            //   字 0 = 0x0200、字 1 = size、字 2.. = size 个 key（2 字/项）、
+            //   之后 size 个 target（2 字/项）
+            0x0200 -> fixTargets(built, sw, size, sw.payloadAt + 2 + size * 2, "sparse-switch-payload", addrMap, oldInsnAt)
+            // array-payload：`0x0300`、字 1 = width、字 2-3 = size，之后是纯数据 —— **没有偏移**
+            0x0300 -> null
+            else -> "payload @${sw.payloadAt} 的标识 0x${ident.toString(16)} 无法识别" +
+                "（${ops.getOpcodeByValue(u0)?.name ?: "未知"}）"
+        }
+    }
+
+    private fun fixTargets(
+        built: ShortArray,
+        sw: SwitchRef,
+        size: Int,
+        targetsAt: Int,
+        what: String,
+        addrMap: IntArray,
+        oldInsnAt: Int,
+    ): String? {
+        // ⚠️ 若 31t 自己**不是从旧指令来的**（头插的 prefix 里的 switch —— 现实中不会有），
+        //    就没有旧位置 → 无法换算 → 如实报错（不静默猜）。
+        if (oldInsnAt < 0) {
+            return "$what @${sw.payloadAt} 的 31t 在新流里的位置 ${sw.insnAt} 查不到旧位置" +
+                "（不在 addrMap 里）—— 无法重算 target"
+        }
+        for (i in 0 until size) {
+            val at = targetsAt + i * 2
+            if (at + 1 >= built.size) return "$what 的第 $i 项越界（@$at）"
+            val oldVal = readInt32(built, at)
+            val oldTarget = oldInsnAt + oldVal
+            if (oldTarget !in addrMap.indices) {
+                return "$what 第 $i 项的 target $oldTarget（旧值 $oldVal）不在 addrMap 范围" +
+                    "（0..${addrMap.size - 1}）"
+            }
+            val newTarget = addrMap[oldTarget]
+            if (newTarget < 0) {
+                return "$what 第 $i 项的 target $oldTarget 不在指令边界（addrMap[$oldTarget] = -1）"
+            }
+            writeInt32(built, at, newTarget - sw.insnAt)
+        }
+        return null
+    }
+
+    /**
+     * **payload 伪指令的长度**（单位：字）。
+     *
+     * 照 dex 格式规范（逐条与 dexlib2 的 `DexBacked*Payload.getCodeUnits()` 对过）：
+     * ```
+     * packed-switch-payload:  字 0 = ident(0x0100)、字 1 = size、字 2-3 = first_key(int32)、
+     *                         字 4.. = size 个 target（每项 int32 = 2 字）
+     *                         → 长度 = 4 + size*2
+     * sparse-switch-payload:  字 0 = ident(0x0200)、字 1 = size、字 2.. = size 个 key（2 字/项）、
+     *                         之后 size 个 target（2 字/项）
+     *                         → 长度 = 2 + size*4
+     * array-payload:          字 0 = ident(0x0300)、字 1 = element_width、字 2-3 = size(int32)、
+     *                         之后是数据
+     *                         → 长度 = 4 + ceil(size*width / 2)
+     * ```
+     *
+     * ⚠️⚠️ **`ident` 是「整个字」（0x0100 / 0x0200 / 0x0300），size 在**下一个字**（字 1）**——
+     * 不是「ident 在低 8 位、size 在高 16 位」。
+     * 第一版就是照「`ident | size<<16`」写的（那份注释是错的），结果 `payloadLength`
+     * 算出的 size 是 0 → 长度只有 4 → 解码又错位、`target` 一个都读不到。
+     * 判据是 dexlib2 的 `getCodeUnits()`：`4 + elementCount*2` / `2 + elementCount*4`。
+     */
+    fun payloadLength(insns: ShortArray, at: Int, fmt: com.android.tools.smali.dexlib2.Format): Int? {
+        if (at + 1 >= insns.size) return null
+        // ⚠️ size 在**字 1**（不是字 0 的高 16 位）
+        val size = insns[at + 1].toInt() and 0xFFFF
+        return when (fmt) {
+            com.android.tools.smali.dexlib2.Format.PackedSwitchPayload -> 4 + size * 2
+            com.android.tools.smali.dexlib2.Format.SparseSwitchPayload -> 2 + size * 4
+            com.android.tools.smali.dexlib2.Format.ArrayPayload -> {
+                // ⚠️ array-payload 的**字 1 是 element_width**（不是 size）：
+                //    字 0 = ident(0x0300)、字 1 = width、字 2-3 = size（int32）
+                if (at + 3 >= insns.size) return null
+                val width = size                       // 字 1 = element_width
+                val count = (insns[at + 2].toInt() and 0xFFFF) or
+                    ((insns[at + 3].toInt() and 0x7FFF) shl 16)   // 字 2-3 = size（int32，非负）
+                if (width <= 0) return null
+                4 + (width.toLong() * count + 1).toInt() / 2
+            }
+            else -> null
+        }
+    }
+
+    private fun readInt32(built: ShortArray, at: Int): Int =
+        (built[at].toInt() and 0xFFFF) or ((built[at + 1].toInt() and 0xFFFF) shl 16)
+
+    private fun writeInt32(built: ShortArray, at: Int, v: Int) {
+        built[at] = (v and 0xFFFF).toShort()
+        built[at + 1] = ((v ushr 16) and 0xFFFF).toShort()
     }
 
     /** 重算一条分支的 offset。返回 null = 成功（或本来就不是分支）。 */

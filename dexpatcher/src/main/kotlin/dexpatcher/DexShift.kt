@@ -57,9 +57,33 @@ internal object DexShift {
         if (itemStart < 0 || oldLen < 0 || itemStart + oldLen > dex.size) {
             return Outcome.Failed("替换区间非法：start=$itemStart oldLen=$oldLen 文件=${dex.size}")
         }
-        val oldAlignedEnd = DexWalk.alignUp(itemStart + oldLen, align)
-        val newAlignedEnd = DexWalk.alignUp(itemStart + newBytes.size, align)
-        val delta = newAlignedEnd - oldAlignedEnd
+        // ⚠️⚠️ **「对齐到 [align]」只适用于「后面还有同段的下一项」**（ART 的
+        //      `CheckIntraSectionIterate`：每项起点按**本段**对齐）。
+        //      若被替换的项是**本段最后一项**，它后面紧跟的是**下一段** ——
+        //      填充量由**下一段**的对齐决定，不再是 [align]。
+        //
+        //      实测踩到（0.2.6）：合成 dex 里 `code_item` 段是最后一个 data 段，
+        //      下一段 `class_data` 是 **1 字节对齐** → 真·结尾就是 item 结束处
+        //      （314，不是 alignUp(314,4)=316）。第一版一律按 [align] 算
+        //      → delta 多 2 → 下游偏移全错位 → 自检报
+        //        「段 type=0x2001 走完到 320，**超过**下一段起点 314（多 6 字节）」。
+        val followAlign = followAlignment(dex, itemStart, oldLen, align)
+        val oldAlignedEnd = DexWalk.alignUp(itemStart + oldLen, followAlign)
+        var newAlignedEnd = DexWalk.alignUp(itemStart + newBytes.size, followAlign)
+        var delta = newAlignedEnd - oldAlignedEnd
+        // ⚠️⚠️ **delta 必须是 4 的倍数** —— 否则后面那些**按 4 对齐**的段
+        //      （`map_list` / 下一段）会整体错位 2 字节。
+        //
+        //      实测踩到（0.2.6）：`code_item` 段是最后一个 4 对齐段，后面是
+        //      `class_data`（**1 字节**对齐）→ followAlign=1 → delta=6（不是 4 的倍数）
+        //      → `map_list` 从 328 挪到 334（**未对齐**）→ 自检报
+        //        「检查#8：段 type=0x1000 的起点 334 未按 4 字节对齐」。
+        //      修法：把 delta 向上凑到 4 的倍数（多出来的字节是**段间零填充**，
+        //      ART 的 `CheckPadding` 只要求「全是 0」，**不要求填充量最小**）。
+        if (delta % 4 != 0) {
+            delta = DexWalk.alignUp(delta, 4)
+            newAlignedEnd = oldAlignedEnd + delta
+        }
         if (delta < 0) {
             // 变短：把后面的往前挪也行，但本工程只在「变长」时走 L2
             // （变短/等长有更便宜的 L0/L1 —— 用 nop 补平，不动任何偏移）
@@ -178,8 +202,37 @@ internal object DexShift {
         return Outcome.Ok(out, count)
     }
 
-    private fun writeU32(buf: ByteArray, at: Int, v: Long) {
-        buf[at] = (v and 0xFF).toByte()
+    /**
+     * 「[itemStart] 处这个长度 [oldLen] 的 item 之后，该按多少字节对齐」。
+     *
+     * 判据（照 ART `CheckIntraSectionIterate` / `CheckMap`）：
+     * - 后面**还有同段的下一个 item** → 按**本段**的对齐（[align]，如 `code_item` = 4）
+     * - 它是**本段最后一个** → 后面是**下一段**，按**下一段**的对齐
+     * - 后面什么都没了（本段是最后一段）→ 按 4（文件尾）
+     *
+     * ⚠️ 走 `map_list` + `DexWalk.walk` 判断「是不是最后一项」，别靠「猜」。
+     */
+    private fun followAlignment(dex: ByteArray, itemStart: Int, oldLen: Int, align: Int): Int {
+        return runCatching {
+            val items = DexWalk.mapItems(dex).sortedBy { it.offset }
+            // ⚠️ 要拿**最后**一个 offset ≤ itemStart 的段（含 itemStart 的那个），
+            //    不是第一个 —— `indexOfFirst` 会命中 header（offset 0），
+            //    于是 idxInSec 找不到、退回 align=4，等于白改。
+            val secIdx = items.indexOfLast { it.type != DexFormat.TYPE_MAP_LIST && it.count > 0 && it.offset <= itemStart }
+            if (secIdx < 0) return@runCatching align
+            val sec = items[secIdx]
+            // 本段内第几个 item？（走一遍拿起点）
+            val w = DexWalk.walk(dex, sec)
+            val idxInSec = w.starts.indexOfFirst { it == itemStart }
+            if (idxInSec < 0) return@runCatching align
+            if (idxInSec < sec.count - 1) return@runCatching align        // 后面还有同段的
+            // 最后一项 → 看下一段的对齐
+            val next = items.getOrNull(secIdx + 1) ?: return@runCatching 4
+            DexSectionLayout.alignmentOf(next.type)
+        }.getOrDefault(align)
+    }
+
+    private fun writeU32(buf: ByteArray, at: Int, v: Long) {        buf[at] = (v and 0xFF).toByte()
         buf[at + 1] = ((v ushr 8) and 0xFF).toByte()
         buf[at + 2] = ((v ushr 16) and 0xFF).toByte()
         buf[at + 3] = ((v ushr 24) and 0xFF).toByte()

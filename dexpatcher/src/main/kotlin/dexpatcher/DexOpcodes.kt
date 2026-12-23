@@ -58,4 +58,36 @@ object DexOpcodes {
 
     /** 人类可读的版本号，用于日志（`039` → `39`）。 */
     fun label(bytes: ByteArray): String = dexVersion(bytes)?.toString() ?: "未知"
+
+    /**
+     * 取一个字（16 位）对应的 opcode —— **payload 伪指令必须按整字查**。
+     *
+     * ⚠️⚠️ 这是 0.2.6 踩到的坑：
+     * ```
+     *   packed-switch-payload 的首字 = 0x0100
+     *   sparse-switch-payload 的首字 = 0x0200
+     *   array-payload          的首字 = 0x0300
+     * ```
+     * 如果按惯例 `op = u0 and 0xFF` 取低 8 位：
+     * - `0x0100 & 0xFF == 0x00` → 会被当成 **nop**（宽度 1）！
+     * - 于是「解码指令流」的循环在 payload 上不会停也不会跳过它，
+     *   而是把它当 `nop` 一样往下走 → 整个解码错位。
+     *
+     * 实测表现（`RegisterRenumber`）：payload 的数据字被当成指令 → 报
+     * 「寄存器重编号失败：32x.BBBB 寄存器 v4 越界：+1 后 v5 > 上限 4」。
+     *
+     * ⚠️ 判据**不能**写成「u0 >= 0x100 就当 payload」—— 普通指令的**整字**也常常
+     * ≥ 0x100（`0x1071` = invoke-static 带 G=1；`0x2101` = 12x 带 A/B）。
+     * 必须**两个条件都满足**：低 8 位是 0 **且** 整字恰好是那三个 ident 之一。
+     * （真 opcode 里没有「低 8 位 == 0x00 且整字 ≥ 0x100」的，因为 `0x00` 是 nop，
+     *   而 nop 的整个字就是 `0x0000`。）
+     */
+    fun opcodeAt(ops: Opcodes, u0: Int): com.android.tools.smali.dexlib2.Opcode? {
+        val w = u0 and 0xFFFF
+        // payload：低 8 位是 0（ident 的 0x0100/0x0200/0x0300 恰好低字节为 0）且整字是 ident
+        if ((w and 0xFF) == 0 && w != 0) {
+            ops.getOpcodeByValue(w)?.let { return it }
+        }
+        return ops.getOpcodeByValue(w and 0xFF)
+    }
 }

@@ -97,10 +97,12 @@ class RegisterRenumberTest {
     @Test
     fun `未识别的 opcode 报错而不是静默跳过`() {
         // 0xff 不是合法 opcode（dexlib2 getOpcodeByValue 返回 null）
+        // ⚠️ 0.2.6 起错误措辞改成了「无法识别的字 0xff」（因为 payload 要按整字查 ——
+        //    见 DexOpcodes.opcodeAt）。所以断言只查「报错了」+ 含该字面值。
         val insns = shortArrayOf(0xff)
         val err = shiftOne(insns, threshold = 0, maxReg = 5)
         assertNotNull("应报错", err)
-        assertTrue(err!!.contains("opcode"))
+        assertTrue("应指出是哪个字（0xff）：$err", err!!.contains("ff"))
     }
 
     @Test

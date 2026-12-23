@@ -30,7 +30,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 - **上游文件一行不改**（除 `settings.gradle` 那一行 `include 'dexpatcher'`、
   根 `build.gradle` 的 group/artifact 改写与关掉 signing）。
 - 上游更新：`git fetch upstream && git merge upstream/main`。
-- 制品：`com.zzgs219.smali:dexpatcher:0.2.5`（当前）+ （传递依赖）
+- 制品：`com.zzgs219.smali:dexpatcher:0.2.6`（当前）+ （传递依赖）
   `com.zzgs219.smali:dexlib2:3.0.10`。
 
 ---
@@ -40,7 +40,7 @@ DexPatcher 已**并入 smali fork**（`zzgs219G/smali`，上游 `google/smali`�
 | # | 铁律 | 违反的代价 |
 |---|---|---|
 | 1 | **改完必须跑测试 + 反向验证**（§1）。改坏生产代码而测试还绿 = 假防线 | 假绿测试曾掩盖"0 条有效断言" |
-| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 188 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
+| 2 | **`skip` 的测试 = 没有这个测试**（§1.2）。样本不在时 191 条里会有 13 条 `assume` 跳过 | `BUILD SUCCESSFUL` 时实际只跑了 16 条 |
 | 3 | **ART 四条布局约束不可违反**（§2）。map 递增 / 物理顺序 / 零填充 / 同 type 连续 | 产物结构合法、dexlib2 能读，**只有真机跑才炸** |
 | 4 | **不许绕过 `@Deprecated` 的 `DexPatcher.replaceCode`**（§2.2）。它产出 ART 拒收的 dex | 已知缺陷的公开入口还在那 |
 | 5 | **改完 `version.env` 的版本号，就不许覆写已发布的同版本**（§4） | 版本是不可变契约，覆盖会让下游不知情拿到不同内容 |
@@ -99,7 +99,7 @@ java -cp "/tmp/dp-classes:/tmp/dp-test-classes:$STD:$DEXLIB:$JUNIT:$HAM" \
 > 缺 `kotlin-reflect` 会抛 `NoSuchMethod`。上面 4 个 `$KC:$STD:$REF:$COR:$ANN` 缺一不可。
 > `jansi` 的 `UnsatisfiedLinkError` 噪音可忽略（不影响编译）。
 
-**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **188 条** / skipped=0）：
+**或者直接跑 gradle**（CI 上就是这条，实测 BUILD SUCCESSFUL / **191 条** / skipped=0）：
 
 ```bash
 cd <smali fork 根>
@@ -125,7 +125,7 @@ public void testAssumptionFailure(Failure f) { skipped++; }
 
 ⚠️ **2026-12-23 起样本走 `TestIo.sample/requireSample`**：找 `-Dsample.dir=` →
 `java.io.tmpdir`（Termux = `$PREFIX/tmp`）→ `user.home` → 仓库根 `tmp/`。
-把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **188 条全跑、skipped=0**（实测）
+把样本拷到 `$PREFIX/tmp/`（4 个 apk + `n_orig.dex` + `orig.apk`）后 **191 条全跑、skipped=0**（实测）
 —— 13 条 skip 不再是必然。
 
 ### 1.3 反向验证（必做）
@@ -227,6 +227,9 @@ artifact-pipeline 的 ProtectBridge）用的是 9 个位置参数的构造器。
 | `debug_info_off` | `CodeItemBuilder.build(...)` 必须把原 `debug_info_off` 传下去，默认 0 会丢行号 |
 | 多条 calls | 每条 invoke 的 `method_idx` 回填位置**各自不同**（由 `InstructionEncoder` 报），不能共用一个下标 |
 | `map_list` 计数 | 追加了 code_item / class_data_item，count 要 +1，且漏建项（原 map 无 code_item）也要补。⚠️「新建的 class_data / code_item」（新建类的方法 + 往已有类加的方法）也要算进去 —— 原先只算「重建的旧项」，dexlib2 读得出来、**只有 ART 拒收**（0.1.6 修） |
+| **payload 要按整字查 opcode** | `0x0100 & 0xFF == 0x00` → 被当 **nop**（宽 1）→ 解码错位。用 `DexOpcodes.opcodeAt(ops, u0)`；⚠️ 判据是「低 8 位是 0 且整字是 0x0100/0x0200/0x0300」，**不能**用「≥0x100 就是 payload」（`0x1071` invoke-static 会被误判）。0.2.6 起 `BranchOffsetRemapper` / `RegisterRenumber` / `PoolInjector` 三处都改用整字查 |
+| **payload 里的 target 相对 31t（不是相对 payload）** | `packed-switch-payload` / `sparse-switch-payload` 的 target 是「相对 switch 那条指令」的 int32 偏移。写成相对 payload → switch 跳错分支（dex 合法、dexlib2 能读）。新值 = 新目标 − 新 31t |
+| **`DexShift` 的对齐用「下一段」** | 被替换项是**本段最后一项**时，后面是**下一段** → 按下一段的对齐（`followAlignment`），不是本段的。实测：`code_item` 后是 `class_data`（1 字节对齐）→ 按 4 算 → delta 多 2 → 自检报「走完 320 超过下一段起点 314」。另：**Δ 必须凑成 4 的倍数**（否则后面 4 对齐的段整体错位） |
 | `highestRegisterUsed` 的 31c | `const-string v0` 是 **31c**（w==2）；只处理 `w==1` 与 35c/3rc 时 `registers_size` 会被算成 **0**（真实 dex 上才发现，合成 dex 没暴露）。判据用 dexlib2 的 `Format`，别手写 opcode 表 |
 | 给已有类加方法 | 只能改 `class_data_item`（追加项），**类定义/字段/注解/static_values 一律不动**。⚠️ 追加项的 `method_idx_diff` 必须**重新排序**（差分非负）；⚠️ `sec.classDefs` 里的 `classIdx` 是**旧**下标 |
 | try 的指令序号 | 插指令后 `try_item` 的 `start_addr`/`insn_count` 与 handler 的 `addr` 都要**按指令序号**平移（头插是单一 delta；`insertBeforeReturn` 是逐段的 addrMap）。`insn_count` 要用 `map(end)-map(start)` 重算，不是照抄 |

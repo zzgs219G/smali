@@ -62,9 +62,21 @@ internal object RegisterRenumber {
         while (i < to) {
             val u0 = insns[i].toInt() and 0xFFFF
             val op = u0 and 0xFF
-            val opcode = ops.getOpcodeByValue(op)
-                ?: return "无法识别的 opcode 0x${op.toString(16)} @$i"
+            // ⚠️ payload 要按**整字**查（0x0100 的低 8 位是 0x00 = nop）
+            val opcode = DexOpcodes.opcodeAt(ops, u0)
+                ?: return "无法识别的字 0x${u0.toString(16)} @$i"
             val fmt = opcode.format
+            // ⚠️ payload 伪指令（0.2.6）：它是**指令流里的数据块**（由 31t 的 offset
+            //    指向），不是指令边界。寄存器重编号按指令顺序走，所以遇到就**原样跳过**
+            //    它的整块长度（不 改任何寄存器号 —— 那不是寄存器）。
+            //    之前这里返回「非指令格式」→ 带 switch 的方法 insertBeforeReturn 全失败。
+            if (fmt.size < 0) {
+                val plen = BranchOffsetRemapper.payloadLength(insns, i, fmt)
+                    ?: return "指令 @$i 的 ${opcode.name} 长度算不出来（首字 0x${u0.toString(16)}）"
+                if (i + plen > to) return "指令 @$i (${opcode.name}) 长度 $plen 越界"
+                i += plen
+                continue
+            }
             val w = fmt.size / 2
             if (w <= 0 || i + w > to) return "指令 @$i (${opcode.name}) 宽度异常：$w"
 
@@ -183,13 +195,11 @@ internal object RegisterRenumber {
                     insns[i + 2] = c.toShort()
                 }
 
-                // payload（ArrayPayload / PackedSwitchPayload / SparseSwitchPayload）：
-                // 出现在指令流里但**不在指令边界上**（由 fill-array-data / switch 指令的
-                // offset 指向）。本函数按顺序解码时会撞上它 —— 说明调用方给的区间里
-                // 混进了 payload，直接报错而不是继续解（继续解必错位）。
+                // payload 已在上面「fmt.size < 0」那段按整块跳过（0.2.6）。
+                // 这里只剩 `UnresolvedOdexInstruction`（真正的未知格式）。
                 Format.ArrayPayload, Format.PackedSwitchPayload,
                 Format.SparseSwitchPayload, Format.UnresolvedOdexInstruction,
-                -> return "指令流 @$i 上遇到非指令格式 ${fmt.name}（payload 不是指令边界）"
+                -> return "指令流 @$i 上遇到非指令格式 ${fmt.name}"
             }
 
             err?.let { return it }

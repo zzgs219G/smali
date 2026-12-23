@@ -75,8 +75,17 @@ class DexL2Test {
         val parsed = SynthDex.parse(r.dex)
         val m = parsed.classes.first { it.type == "Lt/Host;" }.methods.first { it.name == "run" }
         assertEquals("指令数应为 2 + 原 2 条", 4, m.implementation!!.instructions.count())
-        // 新 code_off 与旧的不同（后面整体挪了）
-        assertTrue("code_off 应该变了（memmove 生效）", SynthDex.codeOff(r.dex, "Lt/Host;", "run") != SynthDex.codeOff(dex, "Lt/Host;", "run"))
+        // ⚠️ **不一定**是目标自己的 code_off 变了：变长的是它自己，前面那些
+        //    code_item 的位置不变（它就是它们的原地替换）。判据应是
+        //    「**后面**的 code_item 被推后了」—— 这里 `helper()` 在 run() 之前，
+        //    所以看的是「文件变大」+「code_item 的 insns_size 变大」。
+        assertTrue("产物应变大", r.dex.size > dex.size)
+        assertEquals(
+            "code_item 的 insns_size 应 4 → 10（2 条 3 字前缀 + 原 4 字）",
+            10, DexBuffer(r.dex).u32AsInt(
+                SynthDex.codeOff(r.dex, "Lt/Host;", "run") + DexFormat.CI_INSNS_SIZE, "insns"
+            ),
+        )
     }
 
     @Test

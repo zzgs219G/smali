@@ -22,6 +22,9 @@ import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstructio
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction22t
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction30t
 import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction31t
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutablePackedSwitchPayload
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableSwitchElement
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.writer.io.MemoryDataStore
@@ -233,6 +236,47 @@ internal object SynthDex {
                     ImmutableInstruction10x(Opcode.NOP),          // @4
                     ImmutableInstruction21t(Opcode.IF_EQZ, 3, -5),// @5..6 → @0
                     ImmutableInstruction10x(Opcode.RETURN_VOID),   // @7
+                ),
+                debug = null,
+            ),
+        )
+    )
+
+    /**
+     * **带 packed-switch 的方法**（0.2.6 加）—— 测 `BranchOffsetRemapper` 的 payload 支持。
+     *
+     * 布局（`registers=4`，`p0` = v3）：
+     * ```
+     * 0   packed-switch p0, +5    ← 31t，3 字：[u0=0x2b|p0<<8, off 低, off 高]
+     *                              offset = +5 → payload 在 @5
+     * 3   return-void             ← case 0 目标（@3）
+     * 4   return-void             ← case 1 目标（@4）
+     * 5   packed-switch-payload   ← 4 字头 + 2 个 target（每项 2 字）→ 共 4+4 = 8 字
+     *     ident=0x0100 | size=2<<16
+     *     first_key = 0
+     *     target[0] = 3 - 0 = +3   （相对 switch 指令 @0）
+     *     target[1] = 4 - 0 = +4
+     * ```
+     * 用途：插了指令之后
+     *  · `31t` 的 offset（指向 payload）要变（payload 被推后了）
+     *  · payload 里两个 target 也要变（它们相对 switch 指令，目标是 @3/@4）
+     */
+    fun hostPackedSwitch(registers: Int = 4): ByteArray = build(
+        listOf(
+            method("Lt/Host;", "helper"),
+            method(
+                "Lt/Host;", "run", registers = registers,
+                insns = listOf(
+                    // 31t：packed-switch v3(p0), +5 → payload @5
+                    ImmutableInstruction31t(Opcode.PACKED_SWITCH, 3, 5),   // @0, 3 字
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),             // @3
+                    ImmutableInstruction10x(Opcode.RETURN_VOID),             // @4
+                    ImmutablePackedSwitchPayload(
+                        listOf(
+                            ImmutableSwitchElement(0, 3),   // case 0 → @3（相对 @0）
+                            ImmutableSwitchElement(1, 4),   // case 1 → @4
+                        )
+                    ),                                                       // @5, 8 字
                 ),
                 debug = null,
             ),

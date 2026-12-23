@@ -1360,12 +1360,42 @@ internal object PoolInjector {
                     while (ii < oldInsns.size) {
                         val u0 = oldInsns[ii].toInt() and 0xFFFF
                         val op = u0 and 0xFF
-                        val fmt = ops.getOpcodeByValue(op)?.format
+                        // ⚠️ payload 要按**整字**查（0x0100 的低 8 位是 0x00 = nop）
+                        val fmt = DexOpcodes.opcodeAt(ops, u0)?.format
                             ?: return Result.Failed(
-                                "指令流 @$ii 的 opcode 0x${op.toString(16)} 无法识别"
+                                "指令流 @$ii 的字 0x${u0.toString(16)} 不是可识别的 opcode/payload"
                             )
                         val w = fmt.size / 2
-                        if (w <= 0 || ii + w > oldInsns.size) {
+                        if (w <= 0) {
+                            // ⚠️ **payload 伪指令**（switch / fill-array-data 的数据块）：
+                            //    它**不是指令边界**，按格式算出长度原样拷过去。
+                            //    ⚠️ `addrMap[ii]` **不填**（保持 -1）—— payload 不是
+                            //    指令边界，分支不该指向它（`31t` 指向它是对的，但那条
+                            //    31t 的 offset 由 BranchOffsetRemapper 单独重算）。
+                            //    0.2.6 之前这里直接 Failed → 含 31t 的方法（真实 dex
+                            //    里 2158/31058 = 6.9%）一律走不了 insertBeforeReturn。
+                            val plen = BranchOffsetRemapper.payloadLength(oldInsns, ii, fmt)
+                                ?: return Result.Failed(
+                                    "指令流 @$ii 的 ${fmt.name} 长度算不出来（首字 0x${
+                                        "%04x".format(u0)
+                                    }）"
+                                )
+                            if (ii + plen > oldInsns.size) {
+                                return Result.Failed(
+                                    "指令流 @$ii (${fmt.name}) 长度 $plen 越界（只剩 ${oldInsns.size - ii} 字）"
+                                )
+                            }
+                            // ⚠️ `addrMap[ii]` 也要记（= payload 的新位置）。
+                            //    它**不是指令边界**（分支不该指向它），但 **`31t` 的
+                            //    offset 就是指向 payload 的** → `BranchOffsetRemapper`
+                            //    要拿 addrMap 把「旧 payload 位置 → 新 payload 位置」查出来。
+                            //    不记的话 31t 的 newTarget = -1 → 报「不在指令边界」。
+                            addrMap[ii] = built.size
+                            for (k in 0 until plen) built += oldInsns[ii + k]
+                            ii += plen
+                            continue
+                        }
+                        if (ii + w > oldInsns.size) {
                             return Result.Failed("指令流 @$ii (${fmt.name}) 宽度异常：$w")
                         }
                         // ⚠️ 语义：`addrMap[ii]` 记的是「这条**旧指令**的新位置」。
