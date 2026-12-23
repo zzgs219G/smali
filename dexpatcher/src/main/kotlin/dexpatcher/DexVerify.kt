@@ -54,7 +54,7 @@ object DexVerify {
     /** 一条问题。[check] 是判据编号（1..12），便于日志定位。 */
     private class Problem(val check: Int, val message: String)
 
-    /** 对 [dex] 做全部 11 条结构检查。**不抛异常**（失败即 `clean = false`）。 */
+    /** 对 [dex] 做全部 12 条结构检查。**不抛异常**（失败即 `clean = false`）。 */
     fun check(dex: ByteArray): Result {
         val problems = ArrayList<Problem>()
         fun bad(check: Int, msg: String) {
@@ -67,13 +67,28 @@ object DexVerify {
                     bad(5, "map_list 读不出来：${it.message}")
                     return finish(problems)
                 }
+            // ⚠️ **每段只 walk 一遍**（0.2.5 优化）：原先是 3 遍
+            //    （checkSectionWalking / checkAlignmentsAndPadding / checkReferenceIntegrity
+            //      各走一次）—— 实测 7259004 字节的 dex 上 walk 3 遍共 ~25ms。
+            //    现在一次走完记进 [walked]，三段判据共用同一份结果：
+            //      · 也让「走不完」的段只报一次（原先会在两个检查项里各报一次）
+            val walked = HashMap<Int, DexWalk.Walked>(items.size * 2)
+            items.forEach { item ->
+                if (item.type == DexFormat.TYPE_MAP_LIST || item.count <= 0) return@forEach
+                runCatching { DexWalk.walk(dex, item) }
+                    .onSuccess { walked[item.type] = it }
+                    .onFailure {
+                        bad(6, "段 type=0x${item.type.toString(16)}（${item.count} 项 @${item.offset}）走不完：" +
+                            "${it.message}")
+                    }
+            }
             checkMapOrder(dex, items, ::bad)
-            checkSectionWalking(dex, items, ::bad)
-            checkAlignmentsAndPadding(dex, items, ::bad)
+            checkSectionWalking(dex, items, walked, ::bad)
+            checkAlignmentsAndPadding(dex, items, walked, ::bad)
             checkDataRange(dex, items, ::bad)
             checkIdTableOrder(dex, ::bad)
             checkClassDefOrdering(dex, ::bad)
-            checkReferenceIntegrity(dex, ::bad)
+            checkReferenceIntegrity(dex, items, walked, ::bad)
         } catch (e: Exception) {
             bad(0, "自检过程中抛出异常：${e.javaClass.simpleName}: ${e.message}")
         }
@@ -168,20 +183,21 @@ object DexVerify {
      * 0x5d5c3e、下一段从 0x5d5c40 开始（多 2 字节）—— 两者都合法。
      * 第一版按「必须正好对齐」写 → 对所有真实 dex 误报。
      */
-    private fun checkSectionWalking(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+    private fun checkSectionWalking(
+        dex: ByteArray,
+        items: List<DexWalk.MapItem>,
+        walked: Map<Int, DexWalk.Walked>,
+        bad: (Int, String) -> Unit,
+    ) {
         val mapOff = DexBuffer(dex).u32AsInt(DexFormat.H_MAP_OFF, "map_off")
         items.forEachIndexed { i, item ->
             if (item.type == DexFormat.TYPE_MAP_LIST || item.type == DexFormat.TYPE_HEADER_ITEM) return@forEachIndexed
             if (item.count <= 0) return@forEachIndexed
-            val walked = runCatching { DexWalk.walk(dex, item) }.getOrElse {
-                bad(6, "段 type=0x${item.type.toString(16)}（${item.count} 项 @${item.offset}）走不完：" +
-                    "${it.message}")
-                return@forEachIndexed
-            }
+            val w = walked[item.type] ?: return@forEachIndexed   // 走不完的已在 check() 里报过
             val nextStart = items.getOrNull(i + 1)?.offset ?: mapOff
-            if (walked.end > nextStart) {
-                bad(6, "段 type=0x${item.type.toString(16)} 走完到 ${walked.end}，**超过**下一段起点" +
-                    " $nextStart（多 ${walked.end - nextStart} 字节）—— " +
+            if (w.end > nextStart) {
+                bad(6, "段 type=0x${item.type.toString(16)} 走完到 ${w.end}，**超过**下一段起点" +
+                    " $nextStart（多 ${w.end - nextStart} 字节）—— " +
                     "ART 报 Section overlap or out-of-order map")
             }
         }
@@ -189,7 +205,12 @@ object DexVerify {
 
     // ────────────────────── 7–8：对齐与零填充 ──────────────────────
 
-    private fun checkAlignmentsAndPadding(dex: ByteArray, items: List<DexWalk.MapItem>, bad: (Int, String) -> Unit) {
+    private fun checkAlignmentsAndPadding(
+        dex: ByteArray,
+        items: List<DexWalk.MapItem>,
+        walked: Map<Int, DexWalk.Walked>,
+        bad: (Int, String) -> Unit,
+    ) {
         val mapOff = DexBuffer(dex).u32AsInt(DexFormat.H_MAP_OFF, "map_off")
         items.forEachIndexed { i, item ->
             val al = DexSectionLayout.alignmentOf(item.type)
@@ -197,14 +218,13 @@ object DexVerify {
                 bad(8, "段 type=0x${item.type.toString(16)} 的起点 ${item.offset} 未按 $al 字节对齐")
             }
             if (item.type == DexFormat.TYPE_MAP_LIST) return@forEachIndexed
-            val walked = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEachIndexed
-            val next = items.getOrNull(i + 1)
-            val nextStart = next?.offset ?: mapOff
+            val w = walked[item.type] ?: return@forEachIndexed
+            val nextStart = items.getOrNull(i + 1)?.offset ?: mapOff
             // 段尾到下一段起点之间的字节只能全是 0
-            for (p in walked.end until minOf(nextStart, dex.size)) {
+            for (p in w.end until minOf(nextStart, dex.size)) {
                 if (dex[p].toInt() != 0) {
                     bad(7, "段 type=0x${item.type.toString(16)} 尾部到下一段之间有非零填充" +
-                        "（@$p = 0x${(dex[p].toInt() and 0xFF).toString(16)}，共 ${nextStart - walked.end} 字节）" +
+                        "（@$p = 0x${(dex[p].toInt() and 0xFF).toString(16)}，共 ${nextStart - w.end} 字节）" +
                         "→ ART 的 CheckPadding 会报 Non-zero padding")
                     break
                 }
@@ -427,16 +447,15 @@ object DexVerify {
      * ⚠️ 允许「指向段内某个 item 的起点」但**不要求**该 item 被引用到
      * （实测真实 dex 里有没被引用的 `string_data` 之类 —— 那是原包就有的）。
      */
-    private fun checkReferenceIntegrity(dex: ByteArray, bad: (Int, String) -> Unit) {
-        val items = DexWalk.mapItems(dex)
+    private fun checkReferenceIntegrity(
+        dex: ByteArray,
+        items: List<DexWalk.MapItem>,
+        walked: Map<Int, DexWalk.Walked>,
+        bad: (Int, String) -> Unit,
+    ) {
+        // ⚠️ 共用 check() 里已经 walk 好的结果（0.2.5）：原先这里又走了一遍
         val starts = HashMap<Int, HashSet<Int>>(items.size * 2)
-        val counts = HashMap<Int, Int>(items.size * 2)
-        items.forEach { it ->
-            counts[it.type] = it.count
-            if (it.count <= 0) return@forEach
-            val w = runCatching { DexWalk.walk(dex, it) }.getOrNull() ?: return@forEach
-            starts[it.type] = w.starts.toHashSet()
-        }
+        walked.forEach { (type, w) -> starts[type] = w.starts.toHashSet() }
 
         fun requireIn(type: Int, value: Long, what: String) {
             val set = starts[type] ?: return          // 该段不存在 → 由别的检查项负责
@@ -475,14 +494,14 @@ object DexVerify {
         items.forEach { item ->
             when (item.type) {
                 DexFormat.TYPE_CODE_ITEM -> {
-                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    val w = walked[item.type] ?: return@forEach
                     w.starts.forEach { s ->
                         val v = b.u32(s + DexFormat.CI_DEBUG_INFO_OFF)
                         if (v != 0L) requireIn(DexFormat.TYPE_DEBUG_INFO_ITEM, v, "code_item@$s.debug_info_off")
                     }
                 }
                 DexFormat.TYPE_ANNOTATION_SET_ITEM -> {
-                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    val w = walked[item.type] ?: return@forEach
                     w.starts.forEach { s ->
                         val n = b.u32AsInt(s, "annotation_set size")
                         repeat(n) { k ->
@@ -491,7 +510,7 @@ object DexVerify {
                     }
                 }
                 DexFormat.TYPE_ANNOTATION_SET_REF_LIST -> {
-                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    val w = walked[item.type] ?: return@forEach
                     w.starts.forEach { s ->
                         val n = b.u32AsInt(s, "annotation_set_ref_list size")
                         repeat(n) { k ->
@@ -503,7 +522,7 @@ object DexVerify {
                     }
                 }
                 DexFormat.TYPE_ANNOTATIONS_DIRECTORY_ITEM -> {
-                    val w = runCatching { DexWalk.walk(dex, item) }.getOrNull() ?: return@forEach
+                    val w = walked[item.type] ?: return@forEach
                     w.starts.forEach { s ->
                         val ca = b.u32(s)
                         if (ca != 0L) requireIn(DexFormat.TYPE_ANNOTATION_SET_ITEM, ca, "annotations_directory@$s.class_annotations_off")

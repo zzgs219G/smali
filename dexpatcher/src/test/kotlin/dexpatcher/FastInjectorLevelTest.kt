@@ -80,7 +80,10 @@ class FastInjectorLevelTest {
     }
 
     @Test
-    fun `带 try 的方法不走 L2，note 里说明原因`() {
+    fun `带 try 的方法现在也走 L2（0_2_5 起）且结构自检通过`() {
+        // 0.2.5 之前：带 try → NotApplicable → 只能 L3。
+        // 真实 dex 的第①层注入点 `xiApplication.onCreate` 带 8 个 try
+        // → 之前那种方法注定慢（529ms）。现在能走 L2（83ms）。
         val dex = SynthDex.hostTryWithReturn()
         val spec = FastInjector.Spec(
             "Lt/Host;", "run", "()V",
@@ -89,9 +92,9 @@ class FastInjectorLevelTest {
         val r = FastInjector.tryInject(dex, spec)
         assertTrue("应注入成功：$r", r is FastInjector.Result.Injected)
         val ok = r as FastInjector.Result.Injected
-        assertTrue("note 应说明 L2 未采用：${ok.note}", ok.note.contains("L2 未采用"))
-        assertTrue("原因应提到 try：${ok.note}", ok.note.contains("try"))
-        // 带 try 的产物仍然要结构合法（L3 的 tries 平移逻辑是对的）
+        assertTrue("带 try 也应走 L2：${ok.note.take(120)}", ok.note.startsWith("L2 段内 memmove"))
+        assertTrue("method_ids 不该被动（L2 不动池）", methodIds(dex).contentEquals(methodIds(ok.dex)))
+        // 产物结构合法（DexVerify 12 条，含 #12 引用完整性）
         assertEquals(emptyList<String>(), DexVerify.check(ok.dex).problems)
     }
 

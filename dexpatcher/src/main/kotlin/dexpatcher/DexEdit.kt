@@ -29,6 +29,155 @@ package dexpatcher
  */
 object DexEdit {
 
+    /**
+     * **一条编辑意图**（和实现级别无关）—— 架构文档 §3.3 设计稿的形态。
+     *
+     * ⚠️ 三条操作**语义各不相同**，别混：
+     * - [PrependInsns]：在方法**开头插**一段指令（原指令保留在后面）
+     * - [ReplaceInsns]：把方法指令**整段换成**给的那段（不满用 nop 补 / 可更长）
+     * - [ReplaceMethodBody]：清空原指令**只留**给的那段（replaceBody，L3 语义）
+     */
+    sealed interface Edit {
+        /** 目标方法。 */
+        data class Target(val classType: String, val methodName: String, val methodSignature: String)
+
+        /** 往方法开头插 [insns]（原指令接在后面）。 */
+        data class PrependInsns(val target: Target, val insns: ShortArray) : Edit
+
+        /** 把方法指令整段换成 [insns]（等长/更短走 L0/L1，更长走 L2）。 */
+        data class ReplaceInsns(val target: Target, val insns: ShortArray) : Edit
+
+        /** 清空原方法体，只留 [insns]（= `FastInjector.Spec.replaceBody`）。 */
+        data class ReplaceMethodBody(val target: Target, val insns: ShortArray) : Edit
+    }
+
+    /**
+     * **允许降到哪一级**（§3.3 的 `policy`）。
+     *
+     * ⚠️ **不许静默降级**：`MaxIncremental` 时 L0/L1/L2 做不到就**直接失败**
+     * （而不是偷偷走 L3 的全段重排 —— 那样调用方以为很快，实际慢了几十倍）。
+     */
+    enum class Policy(val deepest: String) {
+        /** 只允许 L0/L1（**零偏移变化**）。要插指令就失败。 */
+        EqualLengthOnly("L1"),
+        /** 只允许 L0–L2（**不动池**）。要引用的方法不在池里就失败。 */
+        MaxIncremental("L2"),
+    }
+
+    /** [Edit] 里用的「级别」。 */
+    enum class Level { L0, L1, L2 }
+
+    /** 一次 [apply] 的结论（§3.3 的 `Result`）。 */
+    sealed interface Applied {
+        /**
+         * 成功。
+         *
+         * @param level 用了哪一级（`L0` / `L1` / `L2`）
+         * @param note  人类可读说明
+         */
+        class Ok(val dex: ByteArray, val level: Level, val note: String) : Applied {
+            override fun toString(): String = "Ok(level=$level, dex=${dex.size}B)"
+        }
+
+        /**
+         * 做不到。**不许静默降级** —— [tried] 逐条说明「为什么这一级 / 这一条不行」。
+         *
+         * @param reason 一句话总结
+         * @param tried  逐条原因（`级别 → 原因`）。给 UI/日志用
+         */
+        class Failed(val reason: String, val tried: List<Pair<String, String>>) : Applied {
+            override fun toString(): String = "Failed($reason, tried=${tried.map { it.first }})"
+        }
+    }
+
+    /**
+     * **事务式**：一组 [edits] 一次写盘。
+     *
+     * ## 为什么是「事务」
+     *
+     * §3.3 的设计是：**要么整批成功，要么一个字节都不动**。
+     * 这里逐条按顺序应用（每条都产出新 dex 给下一条用），任何一条失败
+     * → 丢掉**中间产物**、返回 [Applied.Failed]（调用方的原始 dex 没被改）。
+     *
+     * ## 定级
+     *
+     * 每条 [Edit] 自己看情况走 L0/L1/L2：
+     * ```
+     * PrependInsns        → 只能 L2（插指令必变长）
+     * ReplaceInsns        → 等长 L0 / 更短 L1 / 更长 L2
+     * ReplaceMethodBody   → 只能 L2（清空重写 = 变长/变短都可能）
+     * ```
+     * 整批的 `level` = 各条里**最深**的那一级。
+     *
+     * @param policy 允许降到哪一级（[Policy.EqualLengthOnly] / [Policy.MaxIncremental]）
+     */
+    fun apply(
+        dexBytes: ByteArray,
+        edits: List<Edit>,
+        policy: Policy = Policy.MaxIncremental,
+    ): Applied {
+        if (edits.isEmpty()) return Applied.Failed("edits 为空（没有要做的）", emptyList())
+        var current = dexBytes
+        var deepest = Level.L0
+        val notes = ArrayList<String>(edits.size)
+        for ((i, e) in edits.withIndex()) {
+            val r = when (e) {
+                is Edit.PrependInsns -> prependInsns(
+                    current, e.target.classType, e.target.methodName, e.target.methodSignature, e.insns,
+                )
+                is Edit.ReplaceInsns -> replaceInsns(
+                    current, e.target.classType, e.target.methodName, e.target.methodSignature, e.insns,
+                )
+                is Edit.ReplaceMethodBody -> prependInsns(
+                    current, e.target.classType, e.target.methodName, e.target.methodSignature, e.insns,
+                    replaceBody = true,
+                )
+            }
+            when (r) {
+                is Result.NotApplicable -> {
+                    // ⚠️ **事务**：整批失败 → 原 dex 一个字节不动
+                    return Applied.Failed(
+                        reason = "第 ${i + 1} 条 edit 做不到：${r.reason}",
+                        tried = listOf(
+                            "edit#${i + 1}(${editKind(e)})" to r.reason,
+                            policy.name to "policy 只允许到 ${policy.deepest}（不静默走 L3）",
+                        ),
+                    )
+                }
+                is Result.Ok -> {
+                    val lv = when (r.level) {
+                        "L0" -> Level.L0
+                        "L1" -> Level.L1
+                        else -> Level.L2
+                    }
+                    if (policy == Policy.EqualLengthOnly && lv != Level.L0 && lv != Level.L1) {
+                        return Applied.Failed(
+                            reason = "第 ${i + 1} 条 edit 需要 ${r.level}，但 policy=EqualLengthOnly（只允许 L0/L1）",
+                            tried = listOf(
+                                "edit#${i + 1}(${editKind(e)})" to r.note,
+                                policy.name to "只允许 L0/L1（零偏移变化）；要插指令请用 MaxIncremental",
+                            ),
+                        )
+                    }
+                    if (lv.ordinal > deepest.ordinal) deepest = lv
+                    current = r.dex
+                    notes += "edit#${i + 1} ${r.level}：${r.note}"
+                }
+            }
+        }
+        return Applied.Ok(
+            dex = current,
+            level = deepest,
+            note = "${edits.size} 条 edits 全部成功（最深 $deepest）｜ " + notes.joinToString(" ｜ "),
+        )
+    }
+
+    private fun editKind(e: Edit): String = when (e) {
+        is Edit.PrependInsns -> "PrependInsns"
+        is Edit.ReplaceInsns -> "ReplaceInsns"
+        is Edit.ReplaceMethodBody -> "ReplaceMethodBody"
+    }
+
     /** 一次分级尝试的结果（[replaceInsns] 的老 API 见文件下半部分，保持不变）。 */
     sealed interface Result {
         /**
@@ -179,9 +328,13 @@ object DexEdit {
         val oldDbgOff = src.u32AsInt(co + DexFormat.CI_DEBUG_INFO_OFF, "debug_info_off")
 
         if (triesSize != 0 && !replaceBody) {
-            return Result.NotApplicable(
-                "目标方法带 $triesSize 个 try/catch：L2 不平移 try 的指令序号（走 L3）"
-            )
+            // ⚠️ 0.2.5：**带 try 现在支持了**（原先直接 NotApplicable）。
+            //    做法见下面「try 的平移」一段：`TryBlockRemapper.remap` 本来就收
+            //    一个 `addrMap` 参数，头插是**单一 delta**（所有旧序号 +prefix.size）
+            //    → 传 `{ old -> old + prefix.size }` 即可。
+            //    这条很关键：真实 dex 的**第①层注入点** `xiApplication.onCreate`
+            //    带 8 个 try → 之前那种方法只能走 L3（529ms 而不是 83ms）。
+
         }
         if (!replaceBody && newInsns.isEmpty()) {
             return Result.NotApplicable("没有要插的指令")
@@ -296,12 +449,34 @@ object DexEdit {
         )
 
         val oldLen = DexWalk.itemLength(work, DexFormat.TYPE_CODE_ITEM, co2)
+
+        // ── try/catch 的平移（0.2.5）──
+        //
+        // 头插 prefix.size 个字 → 原指令的序号全部 +prefix.size →
+        //   · `try_item.start_addr` / `insn_count`
+        //   · handler 里每个 `type_addr_pair` 的 `addr`、`catch_all_addr`
+        // 都要跟着挪。这是**单一 delta**（所有旧序号统一 +prefix.size），
+        // 所以判据简单：新 = 旧 + prefix.size。
+        //
+        // ⚠️ handler 里的 `type_idx` 不用改（L2 不动池 → type 下标没变）。
+        // ⚠️ `replaceBody` 时**丢掉** tries（同 `PoolInjector` 的语义：原指令都没了，
+        //    try 的 addr 指着不存在的指令）。
+        val tries: List<CodeItemBuilder.TrySpec> = if (replaceBody || triesSize == 0) {
+            emptyList()
+        } else {
+            decodeTries(work, co2, triesSize, prefix.size)
+                ?: return Result.NotApplicable(
+                    "L2 平移 try/catch 失败（code_item@$co2 有 $triesSize 个 try）：走 L3"
+                )
+        }
+
         val newCodeTmp = CodeItemBuilder.build(
             registersSize = regs,
             insSize = insSize,
             outsSize = outs,
             insns = merged,
             debugInfoOff = 0L,
+            tries = tries,
         )
         // 平移量：本次替换会让 [oldAlignedEnd, …) 整体后移 delta
         val oldAlignedEnd = DexWalk.alignUp(co2 + oldLen, 4)
@@ -319,6 +494,7 @@ object DexEdit {
             outsSize = outs,
             insns = merged,
             debugInfoOff = finalDbg.toLong(),
+            tries = tries,
         )
 
         val shifted = DexShift.replaceItem(work, co2, oldLen, newCode, align = 4)
@@ -415,4 +591,71 @@ object DexEdit {
         val item = DexWalk.mapItems(dex).firstOrNull { it.type == DexFormat.TYPE_DEBUG_INFO_ITEM } ?: return -1
         DexWalk.walk(dex, item).end
     }.getOrDefault(-1)
+
+    /**
+     * 从 [codeOff] 处解出 `tries`，并把其中**所有指令序号**（`start_addr` /
+     * `insn_count` 的端点 / handler 的 `addr` / `catch_all_addr`）都 +[delta]。
+     *
+     * 头插是单一 delta（所有旧序号统一后移），所以直接加就行 —— 不需要 `addrMap`。
+     * `type_idx` **不动**（L2 不动池 → type 下标没变）。
+     *
+     * @return [CodeItemBuilder.TrySpec] 列表；解不出来 → null（调用方回退 L3）
+     */
+    private fun decodeTries(
+        dex: ByteArray,
+        codeOff: Int,
+        triesSize: Int,
+        delta: Int,
+    ): List<CodeItemBuilder.TrySpec>? = runCatching {
+        val b = DexBuffer(dex)
+        val insnsSize = b.u32AsInt(codeOff + DexFormat.CI_INSNS_SIZE, "insns_size")
+        var p = codeOff + DexFormat.CODE_ITEM_HEADER + insnsSize * 2
+        // tries 必须 4 字节对齐（指令区奇数个字时补 2 字节）
+        if ((insnsSize and 1) != 0) p += 2
+        val triesStart = p
+        val handlersStart = triesStart + triesSize * 8
+
+        // 先解 handler_list：每个 handler 的「相对偏移」→「它的内容」
+        val (cnt, n0) = Leb128.readUleb128(dex, handlersStart)
+        var hp = handlersStart + n0
+        val handlerByOffset = HashMap<Int, CodeItemBuilder.TrySpec>()
+        repeat(cnt.toInt()) {
+            val rel = hp - handlersStart            // ⚠️ 相对 list 起点（含 uleb 计数）
+            val (rawSize, n1) = Leb128.readSleb128(dex, hp)
+            hp += n1
+            val pairs = ArrayList<Pair<Int, Int>>()
+            repeat(kotlin.math.abs(rawSize).toInt()) {
+                val (typeIdx, n2) = Leb128.readUleb128(dex, hp); hp += n2
+                val (addr, n3) = Leb128.readUleb128(dex, hp); hp += n3
+                pairs += typeIdx.toInt() to (addr.toInt() + delta)
+            }
+            var catchAll: Int? = null
+            if (rawSize <= 0) {
+                val (addr, n4) = Leb128.readUleb128(dex, hp); hp += n4
+                catchAll = addr.toInt() + delta
+            }
+            handlerByOffset[rel] = CodeItemBuilder.TrySpec(
+                startAddr = 0, insnCount = 0,   // 占位：try_item 里填
+                handlers = pairs, catchAllAddr = catchAll,
+            )
+        }
+
+        // 再解 try_item 数组，把 handler 的 handlers/catchAll 挂上去
+        val out = ArrayList<CodeItemBuilder.TrySpec>(triesSize)
+        repeat(triesSize) { i ->
+            val o = triesStart + i * 8
+            val startAddr = b.u32AsInt(o, "start_addr") + delta
+            val insnCount = b.u16(o + 4)               // 长度不变（单一 delta）
+            val handlerOff = b.u16(o + 6)
+            val h = handlerByOffset[handlerOff]
+                ?: error("try_item[$i] 的 handler_off=$handlerOff 找不到对应的 handler")
+            out += CodeItemBuilder.TrySpec(
+                startAddr = startAddr,
+                insnCount = insnCount,
+                handlers = h.handlers,
+                catchAllAddr = h.catchAllAddr,
+            )
+        }
+        out
+    }.getOrNull()
 }

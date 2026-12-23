@@ -99,14 +99,81 @@ class DexL2Test {
     }
 
     @Test
-    fun `L2 遇到带 try 的方法拒绝（交回 L3），不硬改`() {
+    fun `L2 带 try 的方法：try 与 handler 的指令序号整体平移 prefix 个字`() {
+        // 0.2.5 起带 try 的方法也能走 L2（原先 NotApplicable → 只能 L3）。
+        // 这条很关键：真实 dex 的第①层注入点 `xiApplication.onCreate` 带 8 个 try。
+        // hostTryWithReturn 的 run()：6 条指令 + 1 个 try（覆盖 0..4，catch 在 5）。
         val dex = SynthDex.hostTryWithReturn()
-        // hostTryWithReturn 的 run() 带 1 个 try（6 字指令）；helper() 没有 → 拿 helper 当被调目标
-        // 前缀要**真的更长**（6 字不够：run 本身 6 字 → 会先撞上「该走 L0/L1」那条判据）
-        val pre = prefix(dex, "Lt/Host;", "helper", emptyList(), "V").let { it + it + it }
+        val triesBefore = trySpecs(dex)
+        assertTrue("夹具前提：run 应带 try", triesBefore.isNotEmpty())
+
+        val pre = prefix(dex, "Lt/Host;", "helper", emptyList(), "V")  // 3 字
         val r = DexEdit.prependInsns(dex, "Lt/Host;", "run", "()V", pre)
-        assertTrue("带 try 应 NotApplicable，实际 $r", r is DexEdit.Result.NotApplicable)
-        assertTrue((r as DexEdit.Result.NotApplicable).reason.contains("try"))
+        assertTrue("带 try 也应走 L2，实际 $r", r is DexEdit.Result.Ok)
+        val ok = r as DexEdit.Result.Ok
+        assertEquals("L2", ok.level)
+
+        // ① 结构自检（含 #12 引用完整性）
+        assertEquals("L2 产物结构自检不该报问题", emptyList<String>(), DexVerify.check(ok.dex).problems)
+
+        // ② try 的所有指令序号都 +3（头插 3 字）
+        val triesAfter = trySpecs(ok.dex)
+        assertEquals("try 个数不变", triesBefore.size, triesAfter.size)
+        assertEquals(
+            "try 的 startAddr / insnCount / handler addr 都应 +3",
+            triesBefore.map { "${it.startAddr + 3}|${it.insnCount}|${it.handlers.map { h -> h.second + 3 }}|${it.catchAllAddr?.plus(3)}" },
+            triesAfter.map { "${it.startAddr}|${it.insnCount}|${it.handlers.map { h -> h.second }}|${it.catchAllAddr}" },
+        )
+        // ③ try 的 type_idx 不变（L2 不动池）
+        assertEquals(
+            triesBefore.map { it.handlers.map { h -> h.first } },
+            triesAfter.map { it.handlers.map { h -> h.first } },
+        )
+    }
+
+    /** 读出某 dex 里 `Lt/Host;->run` 的 tries（用它来断言「平移对了没」）。 */
+    private fun trySpecs(dex: ByteArray): List<CodeItemBuilder.TrySpec> {
+        val co = SynthDex.codeOff(dex, "Lt/Host;", "run")
+        val b = DexBuffer(dex)
+        val triesSize = b.u16(co + DexFormat.CI_TRIES_SIZE)
+        if (triesSize == 0) return emptyList()
+        val insnsSize = b.u32AsInt(co + DexFormat.CI_INSNS_SIZE, "insns_size")
+        var p = co + DexFormat.CODE_ITEM_HEADER + insnsSize * 2
+        if ((insnsSize and 1) != 0) p += 2
+        val triesStart = p
+        val handlersStart = triesStart + triesSize * 8
+        val (cnt, n0) = Leb128.readUleb128(dex, handlersStart)
+        var hp = handlersStart + n0
+        val byOff = HashMap<Int, CodeItemBuilder.TrySpec>()
+        repeat(cnt.toInt()) {
+            val rel = hp - handlersStart
+            val (rawSize, n1) = Leb128.readSleb128(dex, hp); hp += n1
+            val pairs = ArrayList<Pair<Int, Int>>()
+            repeat(kotlin.math.abs(rawSize).toInt()) {
+                val (ti, a) = Leb128.readUleb128(dex, hp); hp += a
+                val (addr, a2) = Leb128.readUleb128(dex, hp); hp += a2
+                pairs += ti.toInt() to addr.toInt()
+            }
+            var ca: Int? = null
+            if (rawSize <= 0) {
+                val (addr, a3) = Leb128.readUleb128(dex, hp); hp += a3
+                ca = addr.toInt()
+            }
+            byOff[rel] = CodeItemBuilder.TrySpec(0, 0, pairs, ca)
+        }
+        val out = ArrayList<CodeItemBuilder.TrySpec>()
+        repeat(triesSize) { i ->
+            val o = triesStart + i * 8
+            val h = byOff[b.u16(o + 6)]
+                ?: error("handler_off=${b.u16(o + 6)} 找不到")
+            out += CodeItemBuilder.TrySpec(
+                startAddr = b.u32AsInt(o, "start_addr"),
+                insnCount = b.u16(o + 4),
+                handlers = h.handlers,
+                catchAllAddr = h.catchAllAddr,
+            )
+        }
+        return out
     }
 
     @Test
